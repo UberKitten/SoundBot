@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import random
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +47,20 @@ AUDIO_EXTENSIONS = {
 }
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25MB
 RANDOM_DEFAULT_MAX_LENGTH_SECONDS = 120.0
+
+# Partial-match floor for passive chat triggers in PlaybackCog.on_message.
+# Exact sound names, aliases, and groups resolve before this check, so 1-2 char
+# sounds/aliases (and any exact numeric name) always work.
+PARTIAL_MATCH_MIN_LENGTH = 3
+# Fenced code blocks (```...```) and inline code (``...`` or `...`) are ignored
+# when scanning chat messages for sound triggers.
+_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|``(?:[^`\n]|`(?!`))+``|`[^`\n]+`")
+# Prefixes that commonly introduce numbers in prose (prices like $319, $5k;
+# approximations like ~30, ~30m, ~50%).
+_NUMERIC_PROSE_PREFIXES = frozenset({"$", "~"})
+_NUMERIC_LITERAL_RE = re.compile(
+    r"^(?:\d[\d,._-]*|\.\d+)(?:[kmb%]|s|sec|secs|m|min|mins|h|hr|hrs|d|x|\+)?$"
+)
 
 
 def strip_command_prefix(name: str) -> str:
@@ -1508,6 +1523,19 @@ class PlaybackCog(commands.Cog):
         # Get all configured prefixes
         self.prefixes = settings.twitch_command_prefixes or ["!"]
 
+    @staticmethod
+    def _allow_partial_match(sound_name: str) -> bool:
+        """Return whether a passive chat token may fall back to partial matching.
+
+        Requires at least PARTIAL_MATCH_MIN_LENGTH characters and at least one
+        letter so stray 1-2 char tokens or bare numbers never substring-match
+        unrelated sounds or spam multi-match errors. Exact names, aliases, and
+        groups are checked before this gate.
+        """
+        return len(sound_name) >= PARTIAL_MATCH_MIN_LENGTH and any(
+            ch.isalpha() for ch in sound_name
+        )
+
     def _parse_sound_commands(self, content: str) -> list[str]:
         """Parse sound commands anywhere in a message.
 
@@ -1517,23 +1545,31 @@ class PlaybackCog(commands.Cog):
 
         Word-start anchoring keeps prose and URLs safe: the "?" in
         "youtube.com/watch?v=x" or the "!" in "wow!" never trigger (mid-word
-        or not followed by a name). Trailing punctuation is stripped so
-        "wow !airhorn!" plays airhorn. Unknown names are silently ignored
-        downstream, which keeps remaining false positives harmless.
+        or not followed by a name). Fenced code blocks and inline code spans
+        are stripped before matching, and numeric literals on prose-numeric
+        prefixes ("$319", "$5k", "~30m") are skipped. Trailing punctuation is
+        stripped so "wow !airhorn!" plays airhorn.
         """
-        import re
+        # Replace code spans with a non-whitespace placeholder so code never
+        # triggers sounds and doesn't synthesize fake word boundaries next to
+        # adjacent text (e.g. "foo`bar`!baz").
+        cleaned = _CODE_SPAN_RE.sub("\x00", content)
 
         prefix_pattern = "|".join(re.escape(p) for p in self.prefixes)
-        # Word start → prefix → the name (non-space, not another prefix char)
-        pattern = rf"(?:^|(?<=\s))(?:{prefix_pattern})(\S+)"
+        # Word start → prefix → the name (non-space)
+        pattern = rf"(?:^|(?<=\s))({prefix_pattern})(\S+)"
 
         commands: list[str] = []
-        for match in re.finditer(pattern, content):
-            name = match.group(1).strip().lower()
+        for match in re.finditer(pattern, cleaned):
+            prefix = match.group(1)
+            name = match.group(2).strip().lower()
             # Strip trailing punctuation ("wow !airhorn!" → "airhorn")
             name = name.rstrip(".,!?;:")
-            if name:
-                commands.append(name)
+            if not name:
+                continue
+            if prefix in _NUMERIC_PROSE_PREFIXES and _NUMERIC_LITERAL_RE.match(name):
+                continue
+            commands.append(name)
 
         return commands
 
@@ -1577,7 +1613,9 @@ class PlaybackCog(commands.Cog):
                     audio_path = sound_service.get_audio_path(resolved_name)
 
             if not audio_path:
-                # Try partial match
+                # Try partial match (gated to avoid short/numeric prose noise)
+                if not self._allow_partial_match(sound_name):
+                    continue
                 matches = sound_service.search_sounds(sound_name)
                 if len(matches) == 1:
                     audio_path = sound_service.get_audio_path(matches[0][0])
