@@ -11,6 +11,7 @@ import {
 import { copy } from "clipboard";
 import { showContextMenu, showContextMenuAt } from "context-menu";
 import { attachLongPress } from "long-press";
+import { renderNameLabel } from "name-label";
 import { mergeSoundRepresentation } from "sound-live-update";
 import { showClipForSoundClick } from "video-popover";
 
@@ -161,8 +162,7 @@ export class SoundboardButton extends HTMLElement {
 
     const nameLabel = document.createElement("span");
     nameLabel.className = "sound-name-label";
-    nameLabel.textContent = this.sound.name;
-    nameLabel.title = this.sound.name;
+    renderNameLabel(nameLabel, this.sound);
 
     const sortDisplay = document.createElement("span");
     sortDisplay.className = "sortDisplay";

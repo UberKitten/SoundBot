@@ -8,6 +8,7 @@ class SoundResponse(BaseModel):
     """Sound data for the frontend API."""
 
     name: str
+    name_breaks: tuple[int, ...] = ()
     # Audio file path relative to /sounds/
     audio_path: str
     # Source information
@@ -40,6 +41,7 @@ class GroupResponse(BaseModel):
     """Sound group data for the frontend API."""
 
     name: str
+    name_breaks: tuple[int, ...] = ()
     members: List[str]
     created: Optional[datetime] = None
     random_mode: Literal["together", "separate"] = "together"

@@ -7,6 +7,8 @@ from typing import Literal, Optional, Set
 from fastapi import WebSocket
 from pydantic import BaseModel
 
+from soundbot.web.name_breaks import name_breaks
+
 logger = logging.getLogger(__name__)
 
 
@@ -26,6 +28,7 @@ class GroupUpdateEvent(BaseModel):
 
     type: str = "group_update"
     group_name: str
+    name_breaks: tuple[int, ...] = ()
     members: list[str]
     # Action: "add", "edit", "delete"
     action: str
@@ -103,6 +106,7 @@ class WebSocketManager:
         """Broadcast a group update event to all clients."""
         event = GroupUpdateEvent(
             group_name=group_name,
+            name_breaks=name_breaks(group_name),
             members=members,
             action=action,
             created=created,

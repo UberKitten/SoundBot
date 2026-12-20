@@ -14,6 +14,7 @@ export interface SoundUpdateEvent {
 export interface GroupUpdateEvent {
   type: "group_update";
   group_name: string;
+  name_breaks?: number[];
   members: string[];
   action: "add" | "edit" | "delete";
   created: string | null;

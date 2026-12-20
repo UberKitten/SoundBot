@@ -38,6 +38,9 @@ const stubs = new Map([
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "video-popover") return { url: videoModule, shortCircuit: true };
+    if (specifier === "name-label") {
+      return { url: new URL("../scripts/name-label.ts", import.meta.url).href, shortCircuit: true };
+    }
     const stub = stubs.get(specifier);
     return stub ? { url: stub, shortCircuit: true } : nextResolve(specifier, context);
   },

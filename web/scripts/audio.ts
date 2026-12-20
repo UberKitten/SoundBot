@@ -30,6 +30,7 @@ setVolume(localStorage.getItem("volume"));
 
 export interface Sound {
   name: string;
+  name_breaks?: number[];
   audio_path: string | null;
   source_url: string | null;
   source_title: string | null;
@@ -51,6 +52,7 @@ export interface Sound {
 
 export interface SoundGroup {
   name: string;
+  name_breaks?: number[];
   members: string[];
   created: string | null;
   discord_plays: number;

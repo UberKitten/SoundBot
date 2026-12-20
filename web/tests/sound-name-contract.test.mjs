@@ -96,6 +96,9 @@ const stubs = new Map([
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "name-label") {
+      return { url: new URL("../scripts/name-label.ts", import.meta.url).href, shortCircuit: true };
+    }
     const stub = stubs.get(specifier);
     if (stub) return { url: stub, shortCircuit: true };
     return nextResolve(specifier, context);
@@ -132,7 +135,7 @@ class FakeElement {
     this.classList = new FakeClassList();
     this.style = { setProperty() {}, removeProperty() {} };
     this.className = "";
-    this.textContent = "";
+    this.text = "";
     this.title = "";
   }
 
@@ -146,6 +149,20 @@ class FakeElement {
 
   removeAttribute(name) {
     this.attributes.delete(name);
+  }
+
+  get textContent() {
+    return this.text + this.children.map(child => child.textContent).join("");
+  }
+
+  set textContent(value) {
+    this.children = [];
+    this.text = value;
+  }
+
+  appendChild(child) {
+    this.children.push(child);
+    return child;
   }
 
   replaceChildren(...children) {
@@ -163,6 +180,9 @@ class FakeElement {
 
 globalThis.HTMLElement = FakeElement;
 globalThis.document = {
+  createTextNode(textContent) {
+    return { nodeType: 3, textContent };
+  },
   createElement(tagName) {
     return new FakeElement(tagName);
   },
@@ -210,6 +230,27 @@ test("sound labels render hostile names as text with full hover and accessible t
   assert.equal(button.children[1].title, name);
   assert.equal(button.getAttribute("aria-label"), `Play sound ${name}`);
   assert.equal(globalThis.injected, undefined);
+});
+
+test("break hints insert only text and optional breaks, preserving the original name", () => {
+  const name = `😀first<img>last`;
+  for (const name_breaks of [undefined, [], [7, 12]]) {
+    const button = new SoundboardButton();
+    button.sound = { name, name_breaks, discord_plays: 0, twitch_plays: 0, web_plays: 0 };
+    button.updateLabel();
+    const label = button.children[1];
+    assert.equal(button.title, name);
+    assert.equal(button.getAttribute("aria-label"), `Play sound ${name}`);
+    assert.equal(label.textContent, name);
+    assert.equal(label.title, name);
+    if (name_breaks?.length) {
+      assert.deepEqual(label.children.map(node =>
+        node.nodeType === 3 ? node.textContent : node.children[0].tagName
+      ), ["😀first", "wbr", "<img>", "wbr", "last"]);
+    } else {
+      assert.equal(label.children.length, 0);
+    }
+  }
 });
 
 test("live-update lookup uses exact values without interpolating a CSS selector", () => {

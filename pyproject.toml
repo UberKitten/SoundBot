@@ -16,6 +16,7 @@ dependencies = [
     "bgutil-ytdlp-pot-provider==2.0.2",
     "yt-dlp>=2025.05.22",
     "itsdangerous>=2.2.0",
+    "wordninja==2.0.0",
 ]
 
 [project.optional-dependencies]

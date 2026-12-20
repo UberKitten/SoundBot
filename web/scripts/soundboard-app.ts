@@ -13,6 +13,7 @@ import { GROUPS_API_PATH, SOUNDS_API_PATH, getRandomPrefix } from "config";
 import { showGroupContextMenu, showGroupContextMenuAt } from "context-menu";
 import { init } from "dom-init";
 import { attachLongPress } from "long-press";
+import { renderNameLabel } from "name-label";
 import {
   applySoundLiveUpdate,
   findSoundInSnapshot,
@@ -203,7 +204,10 @@ export class SoundboardApp extends HTMLElement {
 
   handleGroupUpdate(event: GroupUpdateEvent) {
     const { group_name, members, action, created, discord_plays, twitch_plays, web_plays } = event;
-    const groupData: SoundGroup = { name: group_name, members, created, discord_plays, twitch_plays, web_plays };
+    const groupData: SoundGroup = {
+      name: group_name, name_breaks: event.name_breaks, members, created,
+      discord_plays, twitch_plays, web_plays,
+    };
 
     if (action === "delete") {
       this.groups = this.groups.filter((g) => g.name !== group_name);
@@ -609,12 +613,8 @@ export class SoundboardApp extends HTMLElement {
       <span class="group-name-label"></span>
       <span class="sortDisplay"></span>`;
     const groupNameLabel = button.querySelector<HTMLElement>(".group-name-label");
-    const sortDisplay = button.querySelector<HTMLElement>(".sortDisplay");
-    if (groupNameLabel) {
-      groupNameLabel.textContent = group.name;
-      groupNameLabel.title = group.name;
-    }
-    if (sortDisplay) sortDisplay.textContent = this.getGroupSortDisplay(group);
+    if (groupNameLabel) renderNameLabel(groupNameLabel, group);
+    this.updateGroupButtonLabel(button, group);
     button.title = group.name;
     button.setAttribute("aria-label", `Play random sound from group ${group.name}`);
     button.dataset.groupName = group.name;

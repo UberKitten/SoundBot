@@ -65,9 +65,9 @@ registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "audio") return { url: audioModuleUrl, shortCircuit: true };
     if (specifier === "video-popover") return { url: videoModuleUrl, shortCircuit: true };
-    if (specifier === "audio-platform") {
+    if (specifier === "audio-platform" || specifier === "name-label") {
       return {
-        url: new URL("../scripts/audio-platform.ts", import.meta.url).href,
+        url: new URL(`../scripts/${specifier}.ts`, import.meta.url).href,
         shortCircuit: true,
       };
     }

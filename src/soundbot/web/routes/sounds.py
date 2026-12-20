@@ -9,6 +9,7 @@ from soundbot.core.state import state
 from soundbot.services.sounds import sound_service
 from soundbot.web.dependencies import no_cache, require_api_key
 from soundbot.web.models import GroupResponse, SoundResponse, SoundsResponse
+from soundbot.web.name_breaks import name_breaks
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -27,6 +28,7 @@ async def get_sounds():
         sounds.append(
             SoundResponse(
                 name=name,
+                name_breaks=name_breaks(name),
                 audio_path=audio_path,
                 source_url=sound.source_url,
                 source_title=sound.source_title,
@@ -49,6 +51,7 @@ async def get_sounds():
     groups = [
         GroupResponse(
             name=name,
+            name_breaks=name_breaks(name),
             members=group.members,
             created=group.created,
             random_mode=group.random_mode,
