@@ -264,10 +264,24 @@ async def callback(
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             ) as token_resp:
                 if token_resp.status != 200:
-                    body = await token_resp.text()
-                    logger.warning(
-                        f"Discord token exchange failed ({token_resp.status}): {body}"
-                    )
+                    err_code = None
+                    try:
+                        err_json = await token_resp.json(content_type=None)
+                        if isinstance(err_json, dict) and isinstance(err_json.get("error"), str):
+                            err_code = err_json["error"]
+                    except Exception:
+                        pass
+                    if err_code:
+                        logger.warning(
+                            "Discord token exchange failed (%s: %s)",
+                            token_resp.status,
+                            err_code,
+                        )
+                    else:
+                        logger.warning(
+                            "Discord token exchange failed (%s)",
+                            token_resp.status,
+                        )
                     return fail("oauth_failed")
                 token_json = await token_resp.json()
 
