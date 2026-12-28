@@ -1,3 +1,4 @@
+import hmac
 import logging
 import time
 from dataclasses import dataclass
@@ -152,7 +153,7 @@ async def require_api_key(
 ) -> None:
     if not settings.api_key:
         raise HTTPException(status_code=503, detail="API key not configured")
-    if credentials.credentials != settings.api_key:
+    if not hmac.compare_digest(credentials.credentials.encode(), settings.api_key.encode()):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 

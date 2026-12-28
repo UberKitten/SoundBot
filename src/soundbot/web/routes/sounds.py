@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 
 from soundbot.core.state import state
+from soundbot.services.clips import ClipError, ensure_clip
 from soundbot.services.sounds import sound_service
 from soundbot.web.dependencies import no_cache, require_api_key
 from soundbot.web.models import GroupResponse, SoundResponse, SoundsResponse
@@ -79,6 +80,30 @@ async def get_sound_audio(sound_name: str):
         media_type="audio/ogg",
         filename=f"{sound_name}.ogg",
         content_disposition_type="inline",
+    )
+
+
+@router.get(
+    "/api/sounds/{sound_name:path}/video",
+    dependencies=[Depends(require_api_key)],
+)
+async def get_sound_video(sound_name: str) -> FileResponse:
+    """Serve the browser-compatible MP4 clip for a stream integration."""
+    sound = sound_service.get_sound(sound_name)
+    if not sound:
+        raise HTTPException(status_code=404, detail="Sound not found")
+
+    try:
+        result = await ensure_clip(sound, sound_service.sounds_dir)
+    except ClipError:
+        raise HTTPException(status_code=500, detail="Clip generation failed") from None
+    if result is None:
+        raise HTTPException(status_code=404, detail="Sound has no video")
+
+    return FileResponse(
+        result.path,
+        media_type="video/mp4",
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
