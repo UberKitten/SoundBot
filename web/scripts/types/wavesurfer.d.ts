@@ -82,9 +82,10 @@ declare module "wavesurfer" {
     /**
      * With backend "WebAudio" this returns the plugin's WebAudioPlayer shim
      * (audio-element-shaped, carries its own `audioContext`), not a real
-     * HTMLMediaElement. Used to verify the desktop WebAudio context is running.
+     * HTMLMediaElement.
      */
     getMediaElement(): HTMLMediaElement;
+    setMediaElement(media: HTMLMediaElement): void;
     setVolume(volume: number): void;
     getVolume(): number;
     zoom(minPxPerSec: number): void;

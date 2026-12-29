@@ -200,6 +200,12 @@ function syncPlayback(p: Player): void {
     p.playRequested = false;
   }
 
+  // Reassigning currentTime before seeked can restart the same seek every frame.
+  if (p.video.seeking) {
+    p.animationId = requestAnimationFrame(() => syncPlayback(p));
+    return;
+  }
+
   if (state === "stopped") {
     try {
       if (p.video.currentTime !== 0) p.video.currentTime = 0;

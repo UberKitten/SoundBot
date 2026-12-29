@@ -1,4 +1,11 @@
-import { shouldUseMediaElementEngine } from "audio-platform";
+import {
+  closeAudioContext,
+  isIOS,
+  resumeAudioContext,
+  setPlaybackSession,
+  shouldUseMediaElementEngine,
+  watchAudioContext,
+} from "audio-platform";
 import { SOUNDS_API_PATH, SOUNDS_PATH } from "config";
 import { parseInteger, scheduleBackgroundTask } from "utils";
 
@@ -8,6 +15,8 @@ const changeListeners: Map<EventTarget, ChangeListener[]> = new Map();
 const mainAudioEvents = new EventTarget();
 
 let audioCtx: AudioContext | null = null;
+let contextStale = false;
+let unwatchContext: (() => void) | undefined;
 let mainSound: Sound | null = null;
 let mainPending: MainRequest | null = null;
 let mainVoice: Voice | null = null;
@@ -21,12 +30,10 @@ const decodedAudio: Map<string, DecodedAudio> = new Map();
 const activeDecodedAudio: Map<string, DecodedAudio> = new Map();
 const inFlightAudio: Map<string, Promise<AudioBuffer>> = new Map();
 
-const volumeSlider = document.querySelector(
-  "input#volume"
-) as HTMLInputElement | null;
+const volumeSlider = globalThis.document?.querySelector?.<HTMLInputElement>("input#volume");
 
 let volume = 1;
-setVolume(localStorage.getItem("volume"));
+setVolume(globalThis.localStorage?.getItem("volume") ?? null);
 
 export interface Sound {
   name: string;
@@ -121,9 +128,10 @@ interface DecodedAudio {
 }
 
 
-const preferredPlaybackEngine = shouldUseMediaElementEngine()
-  ? "media-element"
-  : "decoded-buffer";
+const preferMediaElement = shouldUseMediaElementEngine();
+// On older WebKit, activation may expire before the first Opus decode fails.
+// Start subsequent attempts for that version directly in the tap handler.
+const unsupportedAudio = new Set<string>();
 
 /**
  * Sets the soundboard volume.
@@ -141,7 +149,7 @@ export function setVolume(vol: string | number | null) {
   );
 
   if (volumeSlider) volumeSlider.value = volumePercent.toString();
-  localStorage.setItem("volume", volumePercent.toString());
+  globalThis.localStorage?.setItem("volume", volumePercent.toString());
 }
 
 export function getVolume() {
@@ -254,25 +262,37 @@ function recordWebPlay(sound: Sound) {
   }).catch(() => {});
 }
 
-function getAudioContext(): AudioContext {
-  if (!audioCtx) audioCtx = new AudioContext();
-  return audioCtx;
-}
-
-function unlockAudioContext(): Promise<void> {
-  const ctx = getAudioContext();
-  if (ctx.state === "running") return Promise.resolve();
-  return ctx.resume().then(() => {
-    if (ctx.state !== "running") {
-      throw new Error("AudioContext did not enter the running state");
-    }
-  });
+function invalidateAudioContext(): void {
+  if (contextStale) return;
+  contextStale = true;
+  // Clear pending plays too, so the next Single tap isn't treated as Stop.
+  stopMainAudio();
+  stopAllButtonAudio();
 }
 
 function beginAudioContextUnlock(): Promise<void> {
-  const contextReady = unlockAudioContext();
-  void contextReady.catch(() => {});
-  return contextReady;
+  setPlaybackSession();
+  if (audioCtx && (contextStale || audioCtx.state === "closed")) {
+    invalidateAudioContext();
+    unwatchContext?.();
+    closeAudioContext(audioCtx);
+    audioCtx = null;
+    decodedAudio.clear();
+    activeDecodedAudio.clear();
+    inFlightAudio.clear();
+    unsupportedAudio.clear();
+  }
+  if (!audioCtx) {
+    audioCtx = new AudioContext();
+    contextStale = false;
+    unwatchContext = watchAudioContext(audioCtx, invalidateAudioContext);
+  }
+  const ctx = audioCtx;
+  const ready = resumeAudioContext(ctx);
+  void ready.catch(() => {
+    if (ctx === audioCtx) invalidateAudioContext();
+  });
+  return ready;
 }
 
 function decodedAudioBytes(buffer: AudioBuffer): number {
@@ -330,7 +350,7 @@ function getDecodedAudio(cacheKey: string): Promise<AudioBuffer> {
   const inFlight = inFlightAudio.get(cacheKey);
   if (inFlight) return inFlight;
 
-  const ctx = getAudioContext();
+  const ctx = audioCtx!;
   const decode = fetch(cacheKey)
     .then((response) => {
       if (!response.ok) {
@@ -338,9 +358,21 @@ function getDecodedAudio(cacheKey: string): Promise<AudioBuffer> {
       }
       return response.arrayBuffer();
     })
-    .then((encodedAudio) => ctx.decodeAudioData(encodedAudio))
+    .then(async (encodedAudio) => {
+      try {
+        return await ctx.decodeAudioData(encodedAudio);
+      } catch (error) {
+        if (
+          ctx === audioCtx && isIOS() && error instanceof DOMException &&
+          (error.name === "EncodingError" || error.name === "NotSupportedError")
+        ) {
+          unsupportedAudio.add(cacheKey);
+        }
+        throw error;
+      }
+    })
     .then((buffer) => {
-      cacheDecodedAudio(cacheKey, buffer);
+      if (ctx === audioCtx) cacheDecodedAudio(cacheKey, buffer);
       return buffer;
     })
     .finally(() => {
@@ -392,7 +424,7 @@ function createBufferVoice(
   buffer: AudioBuffer,
   element: EventTarget
 ): BufferVoice {
-  const ctx = getAudioContext();
+  const ctx = audioCtx!;
   const source = ctx.createBufferSource();
   const gain = ctx.createGain();
   source.buffer = buffer;
@@ -421,7 +453,7 @@ function createMediaVoice(
   cacheKey: string,
   element: EventTarget
 ): MediaVoice {
-  const ctx = getAudioContext();
+  const ctx = audioCtx!;
   const media = document.createElement("audio");
   const source = ctx.createMediaElementSource(media);
   const gain = ctx.createGain();
@@ -505,6 +537,7 @@ async function startMediaButtonAudio(request: ButtonRequest): Promise<void> {
   } catch {
     pendingButtonAudio.delete(request);
     if (typeof voice! !== "undefined") {
+      if (voice.stopped) return;
       removeButtonVoice(voice);
       disconnectVoice(voice);
     }
@@ -520,24 +553,25 @@ async function startMediaButtonAudio(request: ButtonRequest): Promise<void> {
   }
 }
 
-async function startButtonAudio(request: ButtonRequest): Promise<void> {
-  let buffer: AudioBuffer;
-  try {
-    buffer = await getDecodedAudio(request.cacheKey);
-  } catch {
-    if (!request.cancelled) void startMediaButtonAudio(request);
-    return;
-  }
+// Decode and unlock concurrently. A codec failure permits the media fallback;
+// a failed unlock invalidates the context even if decode is still outstanding.
+async function readyBuffer(request: MainRequest | ButtonRequest) {
+  const [buffer] = await Promise.all([
+    getDecodedAudio(request.cacheKey).catch(() => null),
+    request.contextReady,
+  ]);
+  return buffer;
+}
 
-  if (request.cancelled) return;
+async function startButtonAudio(request: ButtonRequest): Promise<void> {
+  let buffer: AudioBuffer | null;
   try {
-    await request.contextReady;
+    buffer = await readyBuffer(request);
   } catch {
-    pendingButtonAudio.delete(request);
-    dispatchTerminalButtonEvent(request.element, "pause");
-    return;
+    return; // beginAudioContextUnlock cancelled all requests on this context.
   }
   if (request.cancelled) return;
+  if (!buffer) return startMediaButtonAudio(request);
   pendingButtonAudio.delete(request);
 
   let voice: BufferVoice;
@@ -584,7 +618,7 @@ export function playButtonAudio(
   attachPlaybackChangeListener(request.element, updateCb);
   pendingButtonAudio.add(request);
   recordWebPlay(sound);
-  if (preferredPlaybackEngine === "media-element") {
+  if (preferMediaElement || unsupportedAudio.has(soundPath)) {
     void startMediaButtonAudio(request);
   } else {
     void startButtonAudio(request);
@@ -665,22 +699,14 @@ async function startMediaMainAudio(request: MainRequest): Promise<void> {
 }
 
 async function startMainAudio(request: MainRequest): Promise<void> {
-  let buffer: AudioBuffer;
+  let buffer: AudioBuffer | null;
   try {
-    buffer = await getDecodedAudio(request.cacheKey);
+    buffer = await readyBuffer(request);
   } catch {
-    void startMediaMainAudio(request);
-    return;
-  }
-
-  if (mainGeneration !== request.generation || mainPending !== request) return;
-  try {
-    await request.contextReady;
-  } catch {
-    failMainRequest(request);
-    return;
+    return; // beginAudioContextUnlock cancelled all requests on this context.
   }
   if (mainGeneration !== request.generation || mainPending !== request) return;
+  if (!buffer) return startMediaMainAudio(request);
 
   let voice: BufferVoice;
   try {
@@ -717,20 +743,21 @@ export function playMainAudio(sound: Sound): AudioPlayback | undefined {
   const soundPath = getSoundPath(sound);
   if (!soundPath) return;
 
+  const contextReady = beginAudioContextUnlock();
   mainGeneration += 1;
   cancelCurrentMainAudio();
   const request: MainRequest = {
     generation: mainGeneration,
     sound,
     cacheKey: soundPath,
-    contextReady: beginAudioContextUnlock(),
+    contextReady,
     mediaStarted: false,
     voice: null,
   };
   mainPending = request;
   mainSound = sound;
   recordWebPlay(sound);
-  if (preferredPlaybackEngine === "media-element") {
+  if (preferMediaElement || unsupportedAudio.has(soundPath)) {
     void startMediaMainAudio(request);
   } else {
     void startMainAudio(request);
@@ -762,7 +789,7 @@ function playbackClock(
       if (!voice || voice.stopped || !voice.started) return 0;
       return voice.engine === "media-element"
         ? voice.media.currentTime
-        : Math.max(0, Math.min(voice.duration, getAudioContext().currentTime - voice.startedAt));
+        : Math.max(0, Math.min(voice.duration, audioCtx!.currentTime - voice.startedAt));
     },
   };
 }

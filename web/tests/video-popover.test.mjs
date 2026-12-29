@@ -207,6 +207,33 @@ test("late video readiness and subsequent buffering catch up to canonical elapse
   assert.equal(video.seekCalls, stoppedSeeks, "seek readiness events must not start a stopped-video seek loop");
 });
 
+test("an in-flight video seek finishes before catch-up or a stopped-clock reset", async () => {
+  const f = await fixture();
+  const playback = clock("playing", 1);
+  f.video.showClipForSoundClick(sound(), playback);
+  const video = f.videos[0];
+  video.canplay();
+  video.seeking = true;
+  const seeks = video.seekCalls;
+  playback.currentTime = 2;
+  f.frame();
+  f.frame();
+  assert.equal(video.seekCalls, seeks);
+  video.seeking = false;
+  f.frame();
+  assert.equal(video.currentTime, 2);
+
+  video.seeking = true;
+  playback.state = "stopped";
+  f.frame();
+  assert.equal(video.paused, true);
+  assert.equal(video.currentTime, 2);
+  video.seeking = false;
+  f.frame();
+  assert.equal(video.currentTime, 0);
+  assert.equal(f.frames.size, 0);
+});
+
 test("same-clip Chaos retrigger waits for its own clock and ignores old voice termination", async () => {
   const f = await fixture();
   const older = clock("playing", 2);

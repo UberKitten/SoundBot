@@ -10,6 +10,7 @@
  */
 
 import { ApiError } from "admin-api";
+import { setPlaybackSession } from "audio-platform";
 import { openModal, ModalController } from "modal";
 import { showToast } from "toast";
 import WaveSurfer from "wavesurfer";
@@ -335,7 +336,7 @@ export function openWaveformEditor(
 
   function stopPlayback(): void {
     playStopAt = null;
-    if (wavesurfer && wavesurfer.isPlaying()) wavesurfer.pause();
+    previewPlayback?.pause();
     updatePlayButton();
   }
 
@@ -369,9 +370,8 @@ export function openWaveformEditor(
     const start = clamp(from, 0, state.duration);
     const end = clamp(to, start + 0.001, state.duration);
     playStopAt = end;
-    wavesurfer.setTime(start);
     const playback = previewPlayback;
-    void playback?.play().catch(() => {
+    void playback?.play(start).catch(() => {
       if (previewPlayback === playback) stopPlayback();
     });
     updatePlayButton();
@@ -414,7 +414,7 @@ export function openWaveformEditor(
 
   function onTimeupdate(currentTime: number): void {
     updatePlayheadReadout(currentTime);
-    if (playStopAt === null) return;
+    if (playStopAt === null || !wavesurfer?.isPlaying()) return;
     if (currentTime >= playStopAt) {
       if (loop) {
         // Loop region playback: jump back to region start.
@@ -898,6 +898,7 @@ export function openWaveformEditor(
 
     // ---- create WaveSurfer ----
     const playbackBackend = selectWaveformPlaybackBackend();
+    setPlaybackSession();
     const waveformHeight = window.matchMedia(
       "(max-width: 719px) and (max-height: 680px)"
     ).matches
@@ -905,9 +906,7 @@ export function openWaveformEditor(
       : 160;
     const ws = WaveSurfer.create({
       container: waveContainer,
-      // iOS/iPadOS uses WaveSurfer's media-element transport bridged through a
-      // user-activated GainNode. Desktop keeps the decoded WebAudio backend for
-      // sample-accurate seeks on VBR MP3s.
+      // Use decoded PCM for precise VBR seeks except on pre-AudioSession iOS.
       backend: playbackBackend,
       height: waveformHeight,
       waveColor: "rgba(255,255,255,0.35)",

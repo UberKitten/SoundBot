@@ -81,6 +81,9 @@ async function settle() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+const iphone = { userAgent: "iPhone AppleWebKit", platform: "iPhone", maxTouchPoints: 5 };
+const ipad = { userAgent: "Macintosh Safari", platform: "MacIntel", maxTouchPoints: 5 };
+
 async function loadAudioModule(options = {}) {
   const stored = new Map();
   if (options.storedVolume !== undefined) {
@@ -241,8 +244,9 @@ async function loadAudioModule(options = {}) {
     }
   }
 
-  class FakeAudioContext {
+  class FakeAudioContext extends EventTarget {
     constructor() {
+      super();
       this.destination = { kind: "destination" };
       this.state = options.contextState ?? "running";
       contexts.push(this);
@@ -269,6 +273,11 @@ async function loadAudioModule(options = {}) {
       return scenario.decodeAudio(encoded);
     }
 
+    async close() {
+      this.state = "closed";
+      this.dispatchEvent(new Event("statechange"));
+    }
+
     async resume() {
       scenario.resumeCalls += 1;
       if (options.resumeAudio) {
@@ -279,7 +288,8 @@ async function loadAudioModule(options = {}) {
     }
   }
 
-  globalThis.document = {
+  globalThis.window = new EventTarget();
+  globalThis.document = Object.assign(new EventTarget(), {
     querySelector(selector) {
       return selector === "input#volume" ? slider : null;
     },
@@ -287,7 +297,7 @@ async function loadAudioModule(options = {}) {
       assert.equal(tagName, "audio");
       return new FakeAudioElement();
     },
-  };
+  });
   globalThis.localStorage = {
     getItem(key) {
       return stored.get(key) ?? null;
@@ -305,6 +315,7 @@ async function loadAudioModule(options = {}) {
         "Mozilla/5.0 (X11; Linux x86_64; rv:141.0) Gecko/20100101 Firefox/141.0",
       platform: options.platform ?? "Linux x86_64",
       maxTouchPoints: options.maxTouchPoints ?? 0,
+      audioSession: options.audioSession,
     },
   });
   globalThis.AudioContext = FakeAudioContext;
@@ -326,6 +337,28 @@ async function loadAudioModule(options = {}) {
   const audio = await import(moduleUrl.href);
   return { audio, scenario, slider, stored, contexts };
 }
+
+test("audio module tolerates missing browser globals in Node", async (t) => {
+  for (const name of ["window", "document", "localStorage", "navigator"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+    delete globalThis[name];
+    if (descriptor) t.after(() => Object.defineProperty(globalThis, name, descriptor));
+  }
+  const audio = await import(`../scripts/audio.ts?audio-test=${++moduleSequence}`);
+  audio.setVolume(200);
+  assert.equal(audio.getVolume(), 200);
+  assert.equal(audio.getActiveAudioGroups().size, 0);
+});
+
+test("an iOS session setter refusal does not block decoded audio", async () => {
+  const { audio, scenario } = await loadAudioModule({
+    ...iphone, audioSession: { set type(value) { throw new Error("not allowed"); } },
+  });
+  const main = audio.playMainAudio(sound("restricted"));
+  await settle();
+  assert.equal(main.state, "playing");
+  assert.equal(scenario.decodeCalls, 1);
+});
 
 test("concurrent main and Chaos plays share one decode and preserve live 0-400% gain", async () => {
   const bees = sound("bees");
@@ -544,7 +577,33 @@ test("active buffers remain reusable when pinned voices fill the LRU", async () 
   audio.stopMainAudio();
 });
 
-test("iOS WebKit uses the boosted media bridge with shared context and full lifecycle", async () => {
+for (const platform of [iphone, ipad]) {
+  test(`modern ${platform.platform} unlocks interrupted audio in the gesture and replays decoded PCM`, async () => {
+    const audioSession = { type: "ambient" };
+    const { audio, scenario } = await loadAudioModule({
+      ...platform, audioSession, contextState: "interrupted", storedVolume: 400,
+    });
+    const item = sound("modern");
+    const main = audio.playMainAudio(item);
+    assert.equal(audioSession.type, "playback");
+    assert.equal(scenario.resumeCalls, 1);
+    await settle();
+    scenario.currentTime = 1.5;
+    const overlap = audio.playButtonAudio(item, () => {});
+    await settle();
+    assert.equal(main.currentTime, 1.5);
+    assert.equal(overlap.currentTime, 0);
+    assert.equal(audio.getMainAudioProgress(), 0.15);
+    assert.equal(scenario.mediaElements.length, 0);
+    assert.equal(scenario.decodeCalls, 1);
+    assert.equal(scenario.sources.length, 2);
+    assert.ok(scenario.gains.every(gain => gain.gain.value === 4));
+    audio.setVolume(0);
+    assert.ok(scenario.gains.every(gain => gain.gain.value === 0));
+  });
+}
+
+test("legacy iOS WebKit uses the boosted media bridge with shared context and full lifecycle", async () => {
   const main = sound("ios-main");
   const chaos = sound("ios-chaos");
   const { audio, scenario, contexts } = await loadAudioModule({
@@ -579,6 +638,8 @@ test("iOS WebKit uses the boosted media bridge with shared context and full life
 
   scenario.mediaElements[0].currentTime = 4;
   assert.equal(audio.getMainAudioProgress(), 0.5);
+  audio.setVolume(0);
+  assert.ok(scenario.gains.every((gain) => gain.gain.value === 0));
   audio.setVolume(275);
   assert.ok(scenario.gains.every((gain) => gain.gain.value === 2.75));
 
@@ -603,7 +664,7 @@ test("iOS WebKit uses the boosted media bridge with shared context and full life
   assert.deepEqual(mainEvents, ["play", "ended"]);
 });
 
-test("touch-capable iPadOS desktop mode also selects the media bridge", async () => {
+test("legacy touch-capable iPadOS desktop mode also selects the media bridge", async () => {
   const item = sound("ipad");
   const { audio, scenario } = await loadAudioModule({
     userAgent:
@@ -626,10 +687,11 @@ test("touch-capable iPadOS desktop mode also selects the media bridge", async ()
   assert.equal(scenario.mediaSources[0].disconnected, true);
 });
 
-test("decode failure falls back to one boosted media start without double counting", async () => {
+test("iOS decode failure falls back to one boosted media start without double counting", async () => {
   const main = sound("fallback-main");
   const chaos = sound("fallback-chaos");
   const { audio, scenario } = await loadAudioModule({
+    ...iphone, audioSession: {},
     decodeAudio: async () => {
       throw new Error("codec unavailable");
     },
@@ -712,6 +774,167 @@ test("a rejected AudioContext unlock never starts or leaks playback", async () =
   assert.deepEqual(events, ["pause"]);
   assert.equal(scenario.counters.length, 1);
 });
+
+test("a denied iOS Opus fallback retries native play inside the next tap for that version", async () => {
+  const { audio, scenario } = await loadAudioModule({
+    ...iphone, audioSession: {},
+    decodeAudio: async () => { throw new DOMException("no Opus", "EncodingError"); },
+    playMedia: async (_, current) => {
+      if (current.mediaPlayCalls === 1) throw new DOMException("gesture expired", "NotAllowedError");
+    },
+  });
+  const item = sound("blocked");
+  const first = audio.playMainAudio(item);
+  await settle();
+  assert.equal(first.state, "stopped");
+  const retry = audio.playButtonAudio(item, () => {});
+  assert.equal(scenario.mediaPlayCalls, 2, "play must not await another fetch or decode");
+  await settle();
+  assert.equal(retry.state, "playing");
+  assert.equal(scenario.decodeCalls, 1);
+  audio.playMainAudio({ ...item, modified: "2026-08-03T12:00:00Z" });
+  await settle();
+  assert.equal(scenario.decodeCalls, 2);
+});
+
+test("a rejected iOS codec fallback leaves neither pending clocks nor active voices", async () => {
+  const { audio, scenario } = await loadAudioModule({
+    ...iphone, audioSession: {},
+    decodeAudio: async () => { throw new Error("no Opus"); },
+    playMedia: async () => { throw new Error("not playable"); },
+  });
+  const item = sound("unsupported");
+  const main = audio.playMainAudio(item);
+  const button = audio.playButtonAudio(item, () => {});
+  await settle();
+  assert.equal(scenario.mediaPlayCalls, 2);
+  assert.equal(scenario.counters.length, 2);
+  assert.equal(main.state, "stopped");
+  assert.equal(button.state, "stopped");
+  assert.equal(audio.getActiveAudioGroups().size, 0);
+  assert.ok(scenario.mediaSources.every(source => source.disconnected));
+});
+
+for (const failure of ["timeout", "rejection", "still suspended", "legacy timeout"]) {
+  test(`${failure} during resume clears both modes and the next gesture recovers`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const hung = failure.endsWith("timeout") ? deferred() : null;
+    const { audio, contexts, scenario } = await loadAudioModule({
+      ...iphone,
+      audioSession: failure === "legacy timeout" ? undefined : {},
+      contextState: "suspended",
+      resumeAudio(ctx) {
+        if (contexts.length > 1) ctx.state = "running";
+        else if (hung) return hung.promise;
+        else if (failure === "rejection") throw new Error("resume denied");
+      },
+    });
+    const item = sound("resume");
+    const main = audio.playMainAudio(item);
+    const events = [];
+    const button = audio.playButtonAudio(item, e => events.push(e.type));
+    await settle();
+    if (hung) {
+      assert.equal(main.state, "pending");
+      t.mock.timers.tick(5000);
+      await settle();
+    }
+    assert.equal(main.state, "stopped");
+    assert.equal(button.state, "stopped");
+    assert.deepEqual(events, ["pause"]);
+    assert.equal(audio.getActiveAudioGroups().size, 0);
+    const replay = audio.playButtonAudio(item, () => {});
+    assert.equal(contexts.length, 2);
+    assert.equal(contexts[0].state, "closed");
+    assert.equal(contexts[1].state, "running");
+    hung?.reject(new Error("late rejection"));
+    await settle();
+    assert.equal(replay.state, "playing");
+    assert.equal(scenario.counters.length, 3);
+  });
+}
+
+for (const event of ["visibility", "pagehide", "persisted pageshow", "interrupted", "closed"]) {
+  test(`iOS ${event} retires voices and replaces the context and cache only on tap`, async () => {
+    const audioSession = {};
+    const { audio, contexts, scenario } = await loadAudioModule({
+      ...ipad, audioSession, contextState: "suspended",
+    });
+    const item = sound("restore");
+    const main = audio.playMainAudio(item);
+    const button = audio.playButtonAudio(item, () => {});
+    await settle();
+    assert.equal(button.state, "playing");
+    if (event === "visibility") {
+      for (const state of ["hidden", "visible"]) {
+        document.visibilityState = state;
+        document.dispatchEvent(new Event("visibilitychange"));
+      }
+    } else if (event === "pagehide") {
+      window.dispatchEvent(new Event("pagehide"));
+      window.dispatchEvent(new Event("pageshow"));
+    } else if (event === "persisted pageshow") {
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    } else {
+      contexts[0].state = event;
+      contexts[0].dispatchEvent(new Event("statechange"));
+    }
+    assert.equal(contexts.length, 1);
+    assert.equal(main.state, "stopped");
+    assert.equal(button.state, "stopped");
+    assert.ok(scenario.sources.every(source => source.stopped && source.disconnected));
+    audioSession.type = "ambient";
+    const replay = audio.playMainAudio(item);
+    assert.equal(audioSession.type, "playback");
+    assert.equal(contexts[0].state, "closed");
+    assert.equal(contexts.length, 2);
+    assert.equal(scenario.resumeCalls, 2);
+    await settle();
+    assert.equal(replay.state, "playing");
+    assert.equal(scenario.decodeCalls, 2);
+  });
+}
+
+test("a late pre-background decode cannot overwrite the fresh same-URL buffer", async () => {
+  const old = deferred();
+  const fresh = audioBuffer(1, 3);
+  const { audio, scenario } = await loadAudioModule({
+    ...iphone, audioSession: {},
+    decodeAudio: async () => scenario.decodeCalls === 1 ? old.promise : fresh,
+  });
+  const item = sound("cache");
+  const pending = audio.playButtonAudio(item, () => {});
+  await settle();
+  window.dispatchEvent(new Event("pagehide"));
+  const replay = audio.playMainAudio(item);
+  await settle();
+  assert.equal(pending.state, "stopped");
+  assert.equal(replay.state, "playing");
+  old.resolve(audioBuffer(1, 8));
+  await settle();
+  audio.playMainAudio(item);
+  await settle();
+  assert.equal(scenario.sources.length, 2);
+  assert.equal(scenario.sources[1].buffer, fresh);
+  assert.equal(scenario.decodeCalls, 2);
+});
+
+for (const [name, platform] of [["Firefox", "Linux"], ["Chromium", "Win32"], ["Safari", "MacIntel"]]) {
+  test(`desktop ${name} keeps active playback and the cache across tab switches`, async () => {
+    const { audio, scenario, contexts } = await loadAudioModule({ userAgent: name, platform });
+    const item = sound("desktop");
+    const main = audio.playMainAudio(item);
+    await settle();
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("pagehide"));
+    audio.playButtonAudio(item, () => {});
+    await settle();
+    assert.equal(main.state, "playing");
+    assert.equal(contexts.length, 1);
+    assert.equal(scenario.decodeCalls, 1);
+    assert.equal(scenario.sources.length, 2);
+  });
+}
 
 test("a versioned URL is the decode-cache identity", async () => {
   const original = sound("versioned", { modified: "2026-08-02T12:00:00Z" });

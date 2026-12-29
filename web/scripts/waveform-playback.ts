@@ -1,16 +1,32 @@
-import { shouldUseMediaElementEngine } from "audio-platform";
+import {
+  closeAudioContext,
+  resumeAudioContext,
+  setPlaybackSession,
+  shouldUseMediaElementEngine,
+  watchAudioContext,
+} from "audio-platform";
 import type { AudioPlatformNavigator } from "audio-platform";
 
 export type WaveformPlaybackBackend = "WebAudio" | "MediaElement";
 
 interface WaveformPlayer {
   getMediaElement(): HTMLMediaElement;
+  setMediaElement(media: HTMLMediaElement): void;
+  setTime(seconds: number): void;
   play(): Promise<void>;
+  pause(): void;
   setVolume(volume: number): void;
 }
 
+// WaveSurfer 7.8.6's WebAudioPlayer is not exported. Its buffer is the actual
+// playback PCM, unlike getDecodedData(), which defaults to 8 kHz for drawing.
+interface WebAudioPlayer extends HTMLMediaElement {
+  constructor: new () => WebAudioPlayer;
+  audioContext: AudioContext;
+  buffer: AudioBuffer;
+}
+
 interface MediaElementBridge {
-  context: AudioContext;
   source: MediaElementAudioSourceNode;
   gain: GainNode;
 }
@@ -18,7 +34,8 @@ interface MediaElementBridge {
 export interface WaveformPreviewPlayback {
   readonly backend: WaveformPlaybackBackend;
   setVolume(volume: number): void;
-  play(): Promise<void>;
+  play(start?: number): Promise<void>;
+  pause(): void;
   destroy(): void;
 }
 
@@ -28,21 +45,13 @@ export function selectWaveformPlaybackBackend(
   return shouldUseMediaElementEngine(nav) ? "MediaElement" : "WebAudio";
 }
 
-function unlockAudioContext(context: AudioContext | undefined): Promise<void> {
-  if (!context || context.state === "running") return Promise.resolve();
-  if (context.state === "closed") {
-    return Promise.reject(new Error("Preview AudioContext is closed"));
-  }
-  return context.resume().then(() => {
-    if (context.state !== "running") {
-      throw new Error("Preview AudioContext did not enter the running state");
-    }
-  });
-}
-
 class PreviewPlayback implements WaveformPreviewPlayback {
   private bridge: MediaElementBridge | null = null;
-  private volume = 1;
+  private context: AudioContext | null = null;
+  private unwatch?: () => void;
+  private stale = false;
+  private generation = 0;
+  private volume: number;
   private destroyed = false;
 
   constructor(
@@ -50,6 +59,9 @@ class PreviewPlayback implements WaveformPreviewPlayback {
     readonly backend: WaveformPlaybackBackend,
     volume: number
   ) {
+    if (backend === "WebAudio") {
+      this.watch((player.getMediaElement() as WebAudioPlayer).audioContext);
+    }
     this.volume = Math.max(0, volume);
     this.applyVolume();
   }
@@ -60,73 +72,127 @@ class PreviewPlayback implements WaveformPreviewPlayback {
     this.applyVolume();
   }
 
-  async play(): Promise<void> {
+  async play(start?: number): Promise<void> {
     if (this.destroyed) throw new Error("Preview playback is destroyed");
+    setPlaybackSession();
+    const generation = ++this.generation;
+    if (this.stale || this.context?.state === "closed") {
+      const media = this.player.getMediaElement();
+      start = start ?? media.currentTime;
+      this.replaceMedia(media);
+    }
+    if (!this.context) this.createMediaElementBridge();
+    const context = this.context!;
+    try {
+      if (this.backend === "MediaElement") {
+        // Native play, like resume, needs to happen in the gesture itself.
+        if (start !== undefined) this.player.setTime(start);
+        await Promise.all([this.player.play(), resumeAudioContext(context)]);
+        return;
+      }
+      // setTime restarts a playing source. On a frozen clock, pause first and
+      // seek now so any user scrub during resume takes precedence.
+      if (context.state !== "running") this.player.pause();
+      if (start !== undefined) this.player.setTime(start);
+      if (context.state !== "running") {
+        await resumeAudioContext(context);
+        if (generation !== this.generation) return;
+      }
+      await this.player.play();
+    } catch (error) {
+      if (context === this.context &&
+          (generation === this.generation || context.state !== "running")) {
+        this.stale = true;
+      }
+      if (generation !== this.generation) return;
+      this.player.pause();
+      throw error;
+    }
+  }
 
-    const context =
-      this.backend === "MediaElement"
-        ? this.ensureMediaElementBridge().context
-        : this.webAudioContext();
-    const contextReady = unlockAudioContext(context);
-    const mediaStarted = this.player.play();
-    await Promise.all([contextReady, mediaStarted]);
+  pause(): void {
+    this.generation++;
+    this.player.pause();
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.pause();
+    this.releaseContext();
+    if (this.backend === "WebAudio") this.releaseWebAudioSource();
+  }
 
-    const bridge = this.bridge;
+  private watch(context: AudioContext): void {
+    this.context = context;
+    this.stale = false;
+    this.unwatch = watchAudioContext(context, () => {
+      this.stale = true;
+      this.pause();
+    });
+  }
+
+  private releaseContext(): void {
+    this.unwatch?.();
+    this.bridge?.source.disconnect();
+    this.bridge?.gain.disconnect();
     this.bridge = null;
-    if (!bridge) return;
+    if (this.context) closeAudioContext(this.context);
+    this.context = null;
+  }
 
-    bridge.source.disconnect();
-    bridge.gain.disconnect();
-    void bridge.context.close().catch(() => {});
+  private releaseWebAudioSource(): void {
+    // WaveSurfer treats its WebAudioPlayer as external: destroy only pauses it.
+    const media = this.player.getMediaElement();
+    if (media.src?.startsWith("blob:")) URL.revokeObjectURL(media.src);
+    media.src = "";
+  }
+
+  private replaceMedia(media: HTMLMediaElement): void {
+    this.player.pause();
+    this.releaseContext();
+    if (this.backend === "WebAudio") {
+      const old = media as WebAudioPlayer;
+      const next = new old.constructor();
+      next.buffer = old.buffer;
+      this.releaseWebAudioSource();
+      this.player.setMediaElement(next);
+      this.watch(next.audioContext);
+    } else {
+      // A media element cannot be attached to a second MediaElementSource.
+      const next = media.cloneNode(false) as HTMLMediaElement;
+      this.player.setMediaElement(next);
+      media.removeAttribute("src");
+      media.load();
+    }
+    this.applyVolume();
   }
 
   private applyVolume(): void {
     if (this.backend === "WebAudio") {
       this.player.setVolume(this.volume);
-      return;
-    }
-
-    if (!this.bridge) {
-      // Native media volume is limited to 0..1. The lazy GainNode bridge takes
-      // over on first play and preserves the editor's existing 0..200% range.
+    } else if (!this.bridge) {
       this.player.setVolume(Math.min(this.volume, 1));
-      return;
+    } else {
+      this.player.setVolume(1);
+      this.bridge.gain.gain.value = this.volume;
     }
-
-    this.player.setVolume(1);
-    this.bridge.gain.gain.value = this.volume;
   }
 
-  private ensureMediaElementBridge(): MediaElementBridge {
-    if (this.bridge) return this.bridge;
-
+  private createMediaElementBridge(): void {
     const context = new AudioContext();
     try {
-      const source = context.createMediaElementSource(
-        this.player.getMediaElement()
-      );
+      const source = context.createMediaElementSource(this.player.getMediaElement());
       const gain = context.createGain();
       source.connect(gain);
       gain.connect(context.destination);
-      this.bridge = { context, source, gain };
+      this.bridge = { source, gain };
+      this.watch(context);
       this.applyVolume();
-      return this.bridge;
     } catch (error) {
-      void context.close().catch(() => {});
+      closeAudioContext(context);
       throw error;
     }
-  }
-
-  private webAudioContext(): AudioContext | undefined {
-    const media = this.player.getMediaElement() as HTMLMediaElement & {
-      audioContext?: AudioContext;
-    };
-    return media.audioContext;
   }
 }
 

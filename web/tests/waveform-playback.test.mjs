@@ -102,8 +102,9 @@ function installAudioHarness(t, options = {}) {
     }
   }
 
-  class FakeAudioContext {
+  class FakeAudioContext extends EventTarget {
     constructor() {
+      super();
       this.destination = { type: "destination", context: this };
       this.state = options.contextState ?? "running";
       this.resumeCalls = 0;
@@ -150,7 +151,7 @@ function installAudioHarness(t, options = {}) {
 }
 
 function createPlayer(options = {}) {
-  const media = options.media ?? { currentTime: 0, paused: true, volume: 1 };
+  let media = options.media ?? { currentTime: 0, paused: true, volume: 1 };
   const volumeAssignments = [];
   const activationAtPlay = [];
 
@@ -162,6 +163,18 @@ function createPlayer(options = {}) {
 
     getMediaElement() {
       return media;
+    },
+
+    setMediaElement(next) {
+      this.media = media = next;
+    },
+
+    setTime(seconds) {
+      media.currentTime = seconds;
+    },
+
+    pause() {
+      media.paused = true;
     },
 
     setVolume(volume) {
@@ -186,7 +199,7 @@ function createPlayer(options = {}) {
   return player;
 }
 
-test("selects MediaElement only for iPhone and touch-Mac iPadOS", () => {
+test("only iPhone and touch-Mac iPadOS without Audio Session need MediaElement", () => {
   const cases = [
     {
       name: "iPhone",
@@ -207,6 +220,11 @@ test("selects MediaElement only for iPhone and touch-Mac iPadOS", () => {
         maxTouchPoints: 5,
       },
       expected: "MediaElement",
+    },
+    {
+      name: "macOS Safari",
+      nav: { userAgent: "Macintosh Safari", platform: "MacIntel", maxTouchPoints: 0 },
+      expected: "WebAudio",
     },
     {
       name: "desktop Firefox",
@@ -232,6 +250,7 @@ test("selects MediaElement only for iPhone and touch-Mac iPadOS", () => {
 
   for (const { name, nav, expected } of cases) {
     assert.equal(selectWaveformPlaybackBackend(nav), expected, name);
+    assert.equal(selectWaveformPlaybackBackend({ ...nav, audioSession: {} }), "WebAudio", name);
   }
 });
 
@@ -394,11 +413,12 @@ test("WebAudio preserves direct WaveSurfer gain and resumes its existing context
   assert.equal(harness.sources.length, 0);
   assert.equal(harness.gains.length, 0);
 
-  const play = playback.play();
+  const play = playback.play(3.5);
   activationOpen = false;
-  assert.deepEqual(player.activationAtPlay, [true]);
-  assert.equal(player.playCalls, 1);
-  assert.equal(existingContext.resumeCalls, 1);
+  assert.equal(player.playCalls, 0, "do not schedule on the suspended clock");
+  assert.equal(player.media.currentTime, 3.5);
+  player.setTime(4.5);
+  assert.equal(existingContext.resumeCalls, 1, "resume runs during activation");
 
   let completed = false;
   void play.then(() => {
@@ -410,6 +430,11 @@ test("WebAudio preserves direct WaveSurfer gain and resumes its existing context
   resumeGate.resolve();
   await play;
   assert.equal(completed, true);
+  assert.equal(player.playCalls, 1);
+  assert.equal(player.media.currentTime, 4.5, "a scrub during resume takes precedence");
+  const restart = playback.play(8);
+  assert.equal(player.media.currentTime, 8, "a running player seeks immediately");
+  await restart;
 
   for (const volume of [0, 1, 2]) playback.setVolume(volume);
   assert.deepEqual(player.volumeAssignments.slice(-3), [0, 1, 2]);
@@ -418,7 +443,161 @@ test("WebAudio preserves direct WaveSurfer gain and resumes its existing context
   assert.equal(harness.gains.length, 0);
 
   playback.destroy();
-  assert.equal(existingContext.closeCalls, 0, "WaveSurfer owns its context");
+  playback.destroy();
+  assert.equal(existingContext.closeCalls, 1, "WaveSurfer only pauses external media");
+});
+
+function installIOS(t) {
+  for (const [key, value] of Object.entries({
+    navigator: { userAgent: "iPhone", audioSession: { type: "ambient" } },
+    document: new EventTarget(),
+    window: new EventTarget(),
+  })) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, key, original);
+      else delete globalThis[key];
+    });
+  }
+}
+
+class PreviewMedia {
+  audioContext = new AudioContext();
+  paused = true;
+  currentTime = 0;
+  buffer = null;
+}
+
+for (const cause of ["visibility", "pagehide", "interrupted", "timeout", "rejection"]) {
+  test(`WebAudio recovers from ${cause} without losing PCM, range or gain`, async (t) => {
+    installIOS(t);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const stalled = deferred();
+    const harness = installAudioHarness(t, {
+      contextState: "interrupted",
+      resume(ctx) {
+        if (ctx === harness.contexts[0]) {
+          if (cause === "timeout") return stalled.promise;
+          if (cause === "rejection") return Promise.reject(new Error("resume denied"));
+        }
+        ctx.state = "running";
+        return Promise.resolve();
+      },
+    });
+    const media = new PreviewMedia();
+    const pcm = { duration: 10, sampleRate: 48000 };
+    media.buffer = pcm;
+    const player = createPlayer({ media });
+    const playback = createWaveformPreviewPlayback(player, selectWaveformPlaybackBackend(), 2);
+    const first = playback.play(2);
+    assert.equal(navigator.audioSession.type, "playback");
+    assert.equal(media.audioContext.resumeCalls, 1);
+    if (cause === "timeout" || cause === "rejection") {
+      t.mock.timers.tick(5000);
+      await assert.rejects(first, /timed out|resume denied/);
+      assert.equal(player.playCalls, 0);
+    } else {
+      await first;
+      assert.equal(media.currentTime, 2);
+      if (cause === "visibility") {
+        for (const state of ["hidden", "visible"]) {
+          document.visibilityState = state;
+          document.dispatchEvent(new Event("visibilitychange"));
+        }
+      } else if (cause === "pagehide") {
+        window.dispatchEvent(new Event("pagehide"));
+        window.dispatchEvent(new Event("pageshow"));
+      } else {
+        media.audioContext.state = "interrupted";
+        media.audioContext.dispatchEvent(new Event("statechange"));
+      }
+    }
+    assert.equal(media.paused, true);
+    assert.equal(harness.contexts.length, 1);
+    const next = playback.play(8.5);
+    assert.equal(media.audioContext.closeCalls, 1);
+    assert.equal(harness.contexts[1].resumeCalls, 1);
+    await next;
+    assert.equal(player.media.buffer, pcm);
+    assert.equal(player.media.volume, 2);
+    assert.equal(player.media.paused, false);
+    assert.equal(player.media.currentTime, 8.5);
+    assert.equal(harness.sources.length, 0);
+    playback.destroy();
+    assert.equal(harness.contexts[1].closeCalls, 1);
+  });
+}
+
+test("paused and superseded ranges never start on a late WebAudio resume", async (t) => {
+  const gate = deferred();
+  installAudioHarness(t, {
+    contextState: "suspended",
+    resume: () => gate.promise,
+  });
+  const media = new PreviewMedia();
+  const player = createPlayer({ media });
+  const playback = createWaveformPreviewPlayback(player, "WebAudio", 1);
+  const first = playback.play(1);
+  playback.pause();
+  const second = playback.play(2);
+  const latest = playback.play(5);
+  media.audioContext.state = "running";
+  gate.resolve();
+  await Promise.all([first, second, latest]);
+  assert.equal(player.playCalls, 1);
+  assert.equal(media.currentTime, 5);
+  playback.destroy();
+});
+
+test("cancelling a hung preview still retires its context when resume times out", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const gate = deferred();
+  const harness = installAudioHarness(t, {
+    contextState: "suspended",
+    resume(ctx) {
+      if (ctx === harness.contexts[0]) return gate.promise;
+      ctx.state = "running";
+      return Promise.resolve();
+    },
+  });
+  const player = createPlayer({ media: new PreviewMedia() });
+  const playback = createWaveformPreviewPlayback(player, "WebAudio", 1);
+  const first = playback.play(1);
+  playback.pause();
+  t.mock.timers.tick(5000);
+  await first;
+  assert.equal(player.playCalls, 0);
+  await playback.play(3);
+  assert.equal(harness.contexts[0].closeCalls, 1);
+  assert.equal(player.playCalls, 1);
+  assert.equal(player.media.currentTime, 3);
+  playback.destroy();
+});
+
+test("legacy iOS replaces the native element before reconnecting gain on return", async (t) => {
+  installIOS(t);
+  delete navigator.audioSession;
+  const harness = installAudioHarness(t);
+  const media = {
+    src: "blob:preview", currentTime: 0,
+    cloneNode() { return { src: this.src, currentTime: 0 }; },
+    removeAttribute() { this.src = ""; },
+    load() {},
+  };
+  const player = createPlayer({ media, enforceNativeVolume: true });
+  const playback = createWaveformPreviewPlayback(player, selectWaveformPlaybackBackend(), 2);
+  await playback.play(1);
+  window.dispatchEvent(new Event("pagehide"));
+  await playback.play(4);
+  assert.equal(harness.contexts[0].closeCalls, 1);
+  assert.equal(harness.sources[0].disconnectCalls, 1);
+  assert.notEqual(player.media, media);
+  assert.equal(harness.sources[1].mediaElement, player.media);
+  assert.equal(player.media.src, "blob:preview");
+  assert.equal(player.media.currentTime, 4);
+  assert.equal(harness.gains[1].gain.value, 2);
+  playback.destroy();
 });
 
 test("a rejected context resume rejects play instead of reporting completion", async (t) => {
@@ -523,8 +702,7 @@ test("controller play cooperates with editor-owned seek, pause, region stop, and
     "MediaElement",
     0.8
   );
-  transport.setTime(region.start);
-  await playback.play();
+  await playback.play(region.start);
   assert.equal(transport.getCurrentTime(), 2);
   assert.equal(transport.isPlaying(), true);
   assert.equal(playCalls, 1);
