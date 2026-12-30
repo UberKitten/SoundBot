@@ -356,11 +356,49 @@ soundboard-button,
   border: 1px solid var(--border-color);
   border-radius: var(--corner-rounding);
   overflow: hidden;
-  margin-bottom: var(--standard-padding);
+  margin-bottom: 6px;
   -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;
-  touch-action: pan-y pinch-zoom;
+  touch-action: pan-y;
+}
+
+.trim-waveform ::part(scroll) {
+  touch-action: pan-y;
+}
+
+.trim-zoom-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: var(--standard-padding);
+  font-size: 0.875rem;
+}
+
+.trim-zoom-bar > span {
+  margin-right: 4px;
+  font-weight: 600;
+}
+
+.trim-zoom-bar .trim-btn {
+  min-width: 44px;
+  padding: 0 10px;
+}
+
+.trim-zoom-bar .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.trim-zoom-bar .trim-btn:enabled:active {
+  background-color: var(--primary-color);
+}
+
+.trim-zoom-bar .trim-btn:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
 }
 
 /* Hover time tooltip (follows the mouse along the waveform). */
@@ -984,13 +1022,23 @@ soundboard-button,
     flex: 1 1 auto;
   }
 
-  .trim-waveform {
-    min-height: 160px;
+  .trim-zoom-bar {
+    gap: 2px;
+    font-size: 0.8125rem;
+  }
+
+  .trim-zoom-bar > span {
+    margin-right: 1px;
+  }
+
+  .trim-zoom-bar .trim-btn {
+    flex: 1 0 auto;
+    padding: 0 2px;
   }
 
   .trim-transport {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .trim-transport .trim-btn {
@@ -1106,6 +1154,13 @@ soundboard-button,
 
   .add-sound .admin-actions .trim-btn-primary {
     flex: 1 1 auto;
+  }
+}
+
+/* Leave the draft save actions in view on shorter desktop screens. */
+@media screen and (min-width: 720px) and (max-height: 840px) {
+  .draft-editor .trim-waveform {
+    min-height: 120px;
   }
 }
 

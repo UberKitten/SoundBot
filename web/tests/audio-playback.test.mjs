@@ -110,6 +110,7 @@ async function loadAudioModule(options = {}) {
     mediaElements,
     mediaSources,
     resumeCalls: 0,
+    suspendCalls: 0,
     mediaPlayCalls: 0,
     fetchAudio:
       options.fetchAudio ??
@@ -271,6 +272,12 @@ async function loadAudioModule(options = {}) {
     decodeAudioData(encoded) {
       scenario.decodeCalls += 1;
       return scenario.decodeAudio(encoded);
+    }
+
+    async suspend() {
+      scenario.suspendCalls++;
+      this.state = "suspended";
+      this.dispatchEvent(new Event("statechange"));
     }
 
     async close() {
@@ -854,8 +861,137 @@ for (const failure of ["timeout", "rejection", "still suspended", "legacy timeou
   });
 }
 
+test("iOS Single replacements keep the session; finish and Stop suspend without dropping PCM", async () => {
+  const transitions = [];
+  const audioSession = {
+    get type() { return transitions.at(-1) ?? "auto"; },
+    set type(value) { transitions.push(value); },
+  };
+  const { audio, contexts, scenario } = await loadAudioModule({ ...iphone, audioSession });
+  const item = sound("repeat");
+  const first = audio.playMainAudio(sound("first"));
+  await settle();
+  const next = audio.playMainAudio(item);
+  await settle();
+  assert.equal(first.state, "stopped");
+  assert.equal(next.state, "playing");
+  assert.equal(scenario.suspendCalls, 0);
+  assert.deepEqual(transitions, ["playback"]);
+
+  scenario.sources[1].finish();
+  assert.equal(contexts[0].state, "suspended");
+  assert.equal(audioSession.type, "auto");
+  const replay = audio.playMainAudio(item);
+  assert.equal(audioSession.type, "playback");
+  assert.equal(scenario.resumeCalls, 1);
+  await settle();
+  assert.equal(replay.state, "playing");
+  assert.equal(contexts.length, 1);
+  assert.equal(scenario.decodeCalls, 2);
+  assert.equal(scenario.sources[2].buffer, scenario.sources[1].buffer);
+  audio.stopMainAudio();
+  assert.equal(contexts[0].state, "suspended");
+  assert.deepEqual(transitions, ["playback", "auto", "playback", "auto"]);
+});
+
+test("iOS replay waits for an in-flight suspend before starting cached PCM", async () => {
+  const { audio, contexts, scenario } = await loadAudioModule({ ...iphone, audioSession: {} });
+  const item = sound("quick");
+  audio.playMainAudio(item);
+  await settle();
+  const ctx = contexts[0];
+  const gate = deferred();
+  ctx.suspend = async () => {
+    await gate.promise;
+    ctx.state = "suspended";
+  };
+  audio.stopMainAudio();
+  const replay = audio.playMainAudio(item);
+  await settle();
+  assert.equal(replay.state, "pending");
+  assert.equal(scenario.sources.length, 1);
+  gate.resolve();
+  await settle();
+  assert.equal(replay.state, "playing");
+  assert.equal(scenario.resumeCalls, 1);
+  assert.equal(scenario.decodeCalls, 1);
+});
+
+test("a late idle soundboard unlock cannot drop the editor's playback session", async () => {
+  const { setPlaybackSession, resetPlaybackSession } = await import(audioPlatformModule);
+  const gate = deferred();
+  const audioSession = { type: "auto" };
+  const { audio, contexts } = await loadAudioModule({
+    ...iphone, audioSession, contextState: "suspended",
+    async resumeAudio(ctx) {
+      await gate.promise;
+      ctx.state = "running";
+    },
+  });
+  audio.playMainAudio(sound("pending"));
+  audio.stopMainAudio();
+  const preview = new AudioContext();
+  setPlaybackSession(preview);
+  gate.resolve();
+  await settle();
+  assert.equal(contexts[0].state, "suspended");
+  assert.equal(audioSession.type, "playback");
+  resetPlaybackSession(preview);
+  assert.equal(audioSession.type, "auto");
+});
+
+test("iOS holds playback until the last active or pending Chaos voice is gone", async () => {
+  const audioSession = { type: "auto" };
+  const gate = deferred();
+  const { audio, scenario, contexts } = await loadAudioModule({
+    ...iphone, audioSession,
+    fetchAudio: (url, s) => url.includes("pending") ? gate.promise : s.responseFor(audioBuffer()),
+  });
+  const item = sound("shared");
+  audio.playMainAudio(item);
+  audio.playButtonAudio(item, () => {});
+  await settle();
+  audio.stopMainAudio();
+  assert.equal(scenario.suspendCalls, 0);
+  const pending = audio.playButtonAudio(sound("pending"), () => {});
+  scenario.sources[1].finish();
+  assert.equal(audioSession.type, "playback");
+  assert.equal(contexts[0].state, "running");
+  audio.stopAllButtonAudio();
+  assert.equal(pending.state, "stopped");
+  assert.equal(audioSession.type, "auto");
+  assert.equal(contexts[0].state, "suspended");
+  gate.resolve(scenario.responseFor(audioBuffer()));
+  const replay = audio.playButtonAudio(item, () => {});
+  await settle();
+  assert.equal(replay.state, "playing");
+  assert.equal(scenario.sources[2].buffer, scenario.sources[1].buffer);
+  scenario.sources[2].finish();
+  assert.equal(contexts[0].state, "suspended");
+  assert.equal(audioSession.type, "auto");
+});
+
+test("iOS Stop during unlock leaves no running idle context after a late resume", async () => {
+  const gate = deferred();
+  const audioSession = { type: "auto" };
+  const { audio, contexts, scenario } = await loadAudioModule({
+    ...iphone, audioSession, contextState: "suspended",
+    async resumeAudio(ctx) {
+      await gate.promise;
+      ctx.state = "running";
+    },
+  });
+  audio.playMainAudio(sound("pending"));
+  audio.stopMainAudio();
+  assert.equal(audioSession.type, "auto");
+  gate.resolve();
+  await settle();
+  assert.equal(contexts[0].state, "suspended");
+  assert.equal(scenario.sources.length, 0);
+});
+
 for (const event of ["visibility", "pagehide", "persisted pageshow", "interrupted", "closed"]) {
-  test(`iOS ${event} retires voices and replaces the context and cache only on tap`, async () => {
+  test(`iOS ${event} immediately closes the context, then rebuilds the cache on tap`, async () => {
     const audioSession = {};
     const { audio, contexts, scenario } = await loadAudioModule({
       ...ipad, audioSession, contextState: "suspended",
@@ -867,8 +1003,10 @@ for (const event of ["visibility", "pagehide", "persisted pageshow", "interrupte
     assert.equal(button.state, "playing");
     if (event === "visibility") {
       for (const state of ["hidden", "visible"]) {
-        document.visibilityState = state;
+        document.hidden = state === "hidden";
         document.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(contexts[0].state, "closed");
+        assert.equal(audioSession.type, "auto");
       }
     } else if (event === "pagehide") {
       window.dispatchEvent(new Event("pagehide"));
@@ -880,6 +1018,8 @@ for (const event of ["visibility", "pagehide", "persisted pageshow", "interrupte
       contexts[0].dispatchEvent(new Event("statechange"));
     }
     assert.equal(contexts.length, 1);
+    assert.equal(contexts[0].state, "closed");
+    assert.equal(audioSession.type, "auto");
     assert.equal(main.state, "stopped");
     assert.equal(button.state, "stopped");
     assert.ok(scenario.sources.every(source => source.stopped && source.disconnected));
@@ -889,6 +1029,8 @@ for (const event of ["visibility", "pagehide", "persisted pageshow", "interrupte
     assert.equal(contexts[0].state, "closed");
     assert.equal(contexts.length, 2);
     assert.equal(scenario.resumeCalls, 2);
+    document.hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
     await settle();
     assert.equal(replay.state, "playing");
     assert.equal(scenario.decodeCalls, 2);
@@ -921,7 +1063,8 @@ test("a late pre-background decode cannot overwrite the fresh same-URL buffer", 
 
 for (const [name, platform] of [["Firefox", "Linux"], ["Chromium", "Win32"], ["Safari", "MacIntel"]]) {
   test(`desktop ${name} keeps active playback and the cache across tab switches`, async () => {
-    const { audio, scenario, contexts } = await loadAudioModule({ userAgent: name, platform });
+    const audioSession = { type: "ambient" };
+    const { audio, scenario, contexts } = await loadAudioModule({ userAgent: name, platform, audioSession });
     const item = sound("desktop");
     const main = audio.playMainAudio(item);
     await settle();
@@ -933,6 +1076,11 @@ for (const [name, platform] of [["Firefox", "Linux"], ["Chromium", "Win32"], ["S
     assert.equal(contexts.length, 1);
     assert.equal(scenario.decodeCalls, 1);
     assert.equal(scenario.sources.length, 2);
+    audio.stopMainAudio();
+    audio.stopAllButtonAudio();
+    assert.equal(contexts[0].state, "running");
+    assert.equal(scenario.suspendCalls, 0);
+    assert.equal(audioSession.type, "ambient");
   });
 }
 

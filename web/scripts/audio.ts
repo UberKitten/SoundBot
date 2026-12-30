@@ -1,9 +1,11 @@
 import {
   closeAudioContext,
   isIOS,
+  resetPlaybackSession,
   resumeAudioContext,
   setPlaybackSession,
   shouldUseMediaElementEngine,
+  suspendAudioContext,
   watchAudioContext,
 } from "audio-platform";
 import { SOUNDS_API_PATH, SOUNDS_PATH } from "config";
@@ -15,7 +17,6 @@ const changeListeners: Map<EventTarget, ChangeListener[]> = new Map();
 const mainAudioEvents = new EventTarget();
 
 let audioCtx: AudioContext | null = null;
-let contextStale = false;
 let unwatchContext: (() => void) | undefined;
 let mainSound: Sound | null = null;
 let mainPending: MainRequest | null = null;
@@ -262,36 +263,47 @@ function recordWebPlay(sound: Sound) {
   }).catch(() => {});
 }
 
+function suspendIfIdle(): void {
+  if (!audioCtx || mainPending || mainVoice || pendingButtonAudio.size || buttonAudio.size) return;
+  if (!isIOS()) return;
+  suspendAudioContext(audioCtx);
+  resetPlaybackSession(audioCtx);
+}
+
 function invalidateAudioContext(): void {
-  if (contextStale) return;
-  contextStale = true;
-  // Clear pending plays too, so the next Single tap isn't treated as Stop.
+  const ctx = audioCtx;
+  if (!ctx) return;
+  unwatchContext?.();
+  unwatchContext = undefined;
+  audioCtx = null;
   stopMainAudio();
   stopAllButtonAudio();
+  closeAudioContext(ctx);
+  decodedAudio.clear();
+  activeDecodedAudio.clear();
+  inFlightAudio.clear();
+  unsupportedAudio.clear();
+  resetPlaybackSession(ctx);
 }
 
 function beginAudioContextUnlock(): Promise<void> {
-  setPlaybackSession();
-  if (audioCtx && (contextStale || audioCtx.state === "closed")) {
-    invalidateAudioContext();
-    unwatchContext?.();
-    closeAudioContext(audioCtx);
-    audioCtx = null;
-    decodedAudio.clear();
-    activeDecodedAudio.clear();
-    inFlightAudio.clear();
-    unsupportedAudio.clear();
-  }
+  if (audioCtx?.state === "closed") invalidateAudioContext();
   if (!audioCtx) {
     audioCtx = new AudioContext();
-    contextStale = false;
     unwatchContext = watchAudioContext(audioCtx, invalidateAudioContext);
   }
   const ctx = audioCtx;
+  setPlaybackSession(ctx);
   const ready = resumeAudioContext(ctx);
-  void ready.catch(() => {
-    if (ctx === audioCtx) invalidateAudioContext();
-  });
+  void ready.then(
+    () => {
+      // Stop can arrive while the context is still resuming.
+      if (ctx === audioCtx) suspendIfIdle();
+    },
+    () => {
+      if (ctx === audioCtx) invalidateAudioContext();
+    }
+  );
   return ready;
 }
 
@@ -518,6 +530,7 @@ function finishButtonVoice(voice: Voice, eventType: "pause" | "ended"): void {
   removeButtonVoice(voice);
   disconnectVoice(voice);
   dispatchTerminalButtonEvent(voice.element, eventType);
+  suspendIfIdle();
 }
 
 async function startMediaButtonAudio(request: ButtonRequest): Promise<void> {
@@ -543,6 +556,7 @@ async function startMediaButtonAudio(request: ButtonRequest): Promise<void> {
     }
     if (!request.cancelled) {
       dispatchTerminalButtonEvent(request.element, "pause");
+      suspendIfIdle();
     }
     return;
   }
@@ -632,24 +646,18 @@ export function playButtonAudio(
 
 function stopMainVoice(voice: Voice, eventType: "pause" | "ended"): void {
   if (mainVoice !== voice || voice.stopped) return;
-  mainVoice = null;
-  mainSound = null;
-  disconnectVoice(voice);
-  dispatchPlaybackEvent(mainAudioEvents, eventType);
+  cancelCurrentMainAudio(eventType);
+  suspendIfIdle();
 }
 
-function cancelCurrentMainAudio(): boolean {
-  const hadPending = mainPending !== null;
+// Single replacement cancels the old voice without dropping the session.
+function cancelCurrentMainAudio(eventType: "pause" | "ended" = "pause"): void {
+  if (!mainPending && !mainVoice) return;
   mainPending = null;
-  if (mainVoice) {
-    stopMainVoice(mainVoice, "pause");
-    return true;
-  }
-  if (hadPending) {
-    mainSound = null;
-    dispatchPlaybackEvent(mainAudioEvents, "pause");
-  }
-  return hadPending;
+  if (mainVoice) disconnectVoice(mainVoice);
+  mainVoice = null;
+  mainSound = null;
+  dispatchPlaybackEvent(mainAudioEvents, eventType);
 }
 
 function failMainRequest(request: MainRequest): void {
@@ -657,6 +665,7 @@ function failMainRequest(request: MainRequest): void {
   if (mainPending === request) mainPending = null;
   mainSound = null;
   dispatchPlaybackEvent(mainAudioEvents, "pause");
+  suspendIfIdle();
 }
 
 async function startMediaMainAudio(request: MainRequest): Promise<void> {
@@ -857,7 +866,9 @@ export function removeMainAudioChangeListener(cb: ChangeListener) {
 
 export function stopMainAudio() {
   mainGeneration += 1;
+  if (!mainPending && !mainVoice) return;
   cancelCurrentMainAudio();
+  suspendIfIdle();
 }
 
 export function stopAllButtonAudio() {
@@ -865,7 +876,10 @@ export function stopAllButtonAudio() {
     request.cancelled = true;
     dispatchTerminalButtonEvent(request.element, "pause");
   });
-  pendingButtonAudio.clear();
+  if (pendingButtonAudio.size) {
+    pendingButtonAudio.clear();
+    suspendIfIdle();
+  }
 
   buttonAudio.forEach((voices) => {
     voices.slice().forEach((voice) => finishButtonVoice(voice, "pause"));

@@ -235,6 +235,9 @@ async function fixture(t, options = {}) {
   class FakeAudioContext {
     state = "running";
     destination = {};
+    async suspend() { this.state = "suspended"; }
+    async resume() { this.state = "running"; }
+    async close() { this.state = "closed"; }
     get currentTime() { return scenario.time; }
     createBufferSource() {
       const source = new FakeSource();

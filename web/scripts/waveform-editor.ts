@@ -10,7 +10,6 @@
  */
 
 import { ApiError } from "admin-api";
-import { setPlaybackSession } from "audio-platform";
 import { openModal, ModalController } from "modal";
 import { showToast } from "toast";
 import WaveSurfer from "wavesurfer";
@@ -19,12 +18,17 @@ import {
   computeZoomScroll,
   decideWheelZoom,
   formatTimestamp,
-  retainPendingZoomFocus,
+  frameSelection,
+  normalizeZoom,
   parseTimestamp,
-  WAVEFORM_ZOOM_MAX,
+  retainPendingZoomFocus,
+  shouldFocusSelection,
+  stepZoom,
+  zoomLimit,
+  ZoomFrame,
   WAVEFORM_ZOOM_MIN,
-  WAVEFORM_ZOOM_STEP,
 } from "waveform-controls";
+import { bindWaveformTouch } from "waveform-touch";
 import {
   createWaveformPreviewPlayback,
   selectWaveformPlaybackBackend,
@@ -143,9 +147,6 @@ export function openWaveformEditor(
   // dirty checks, reload metadata, or save requests.
   let previewVolumePercent = 100;
   let interactionCleanup: (() => void) | null = null;
-  let zoomRaf = 0;
-  let pendingZoomFocus: { focalTime: number; focalViewportX: number } | null =
-    null;
 
   const state: EditorState = {
     duration: 0,
@@ -281,11 +282,6 @@ export function openWaveformEditor(
   function destroyWavesurfer(): void {
     interactionCleanup?.();
     interactionCleanup = null;
-    if (zoomRaf) {
-      cancelAnimationFrame(zoomRaf);
-      zoomRaf = 0;
-      pendingZoomFocus = null;
-    }
     if (wavesurfer) {
       try {
         wavesurfer.destroy();
@@ -556,7 +552,14 @@ export function openWaveformEditor(
     waveContainer.addEventListener(
       "pointerdown",
       (e: PointerEvent) => {
-        if (e.button !== 0) return; // primary button / touch only
+        if (e.pointerType === "touch") {
+          // Neither WaveSurfer drag helper tracks pointer IDs. Keep touch
+          // presses out of both before they install document listeners.
+          pointerDown = null;
+          e.stopPropagation();
+          return;
+        }
+        if (e.button !== 0) return;
         pointerDown = { id: e.pointerId, x: e.clientX, y: e.clientY };
         regionMovedDuringPointer = false;
         hideTooltip();
@@ -619,6 +622,45 @@ export function openWaveformEditor(
       });
     });
     waveContainer.addEventListener("pointerleave", hideTooltip);
+
+    // Pointer release already handles seeking. Never let a compatibility
+    // click (including one synthesized after a pinch) seek a second time.
+    waveContainer.addEventListener("click", (e) => e.stopPropagation(), true);
+
+    const zoomBar = document.createElement("div");
+    zoomBar.className = "trim-zoom-bar draft-trim-step";
+    zoomBar.setAttribute("role", "group");
+    zoomBar.setAttribute("aria-label", "Waveform zoom controls");
+    const zoomLabel = document.createElement("span");
+    zoomLabel.textContent = "Zoom";
+    zoomBar.appendChild(zoomLabel);
+
+    function zoomButton(label: string, content: string, action: () => void) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "trim-btn";
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.innerHTML = content;
+      button.disabled = true;
+      button.addEventListener("click", action);
+      zoomBar.appendChild(button);
+      return button;
+    }
+
+    const zoomOut = zoomButton("Zoom out", svgIcon('<path d="M5 12h14"/>'), () =>
+      zoomAtCenter(stepZoom(view(), currentZoom, "out"))
+    );
+    const zoomIn = zoomButton("Zoom in", svgIcon('<path d="M5 12h14M12 5v14"/>'), () =>
+      zoomAtCenter(stepZoom(view(), currentZoom, "in"))
+    );
+    zoomButton("Zoom to selection start", "Start", () => focusOn("start"));
+    zoomButton("Zoom to selection end", "End", () => focusOn("end"));
+    zoomButton("Zoom to selection", "Selection", () => focusOn("selection"));
+    const zoomAll = zoomButton("Zoom out to full waveform", "All", () =>
+      zoomAtCenter(WAVEFORM_ZOOM_MIN)
+    );
+    modal.body.appendChild(zoomBar);
 
     // -- primary transport row --
     const transport = document.createElement("div");
@@ -774,28 +816,19 @@ export function openWaveformEditor(
     const zoom = document.createElement("input");
     zoom.type = "range";
     zoom.min = String(WAVEFORM_ZOOM_MIN);
-    zoom.max = String(WAVEFORM_ZOOM_MAX);
-    zoom.step = String(WAVEFORM_ZOOM_STEP);
+    zoom.step = "any";
+    zoom.disabled = true;
     zoom.value = String(WAVEFORM_ZOOM_MIN);
     zoom.setAttribute("aria-label", "Waveform zoom");
     let currentZoom = WAVEFORM_ZOOM_MIN;
-    zoom.addEventListener("input", () => {
-      if (zoomRaf) {
-        cancelAnimationFrame(zoomRaf);
-        zoomRaf = 0;
-        pendingZoomFocus = null;
-      }
-      currentZoom = clamp(
-        Number(zoom.value),
-        WAVEFORM_ZOOM_MIN,
-        WAVEFORM_ZOOM_MAX
-      );
-      zoom.value = String(currentZoom);
-      try {
-        wavesurfer?.zoom(currentZoom);
-      } catch {
-        /* zoom before ready — ignore */
-      }
+    zoom.addEventListener("input", () => zoomAtCenter(Number(zoom.value)));
+    // A native range increment can fall entirely below the fit threshold,
+    // sending the slider back to zero on every keypress.
+    zoom.addEventListener("keydown", (event) => {
+      const increase = ["ArrowRight", "ArrowUp", "PageUp"].includes(event.key);
+      if (!increase && !["ArrowLeft", "ArrowDown", "PageDown"].includes(event.key)) return;
+      event.preventDefault();
+      zoomAtCenter(stepZoom(view(), currentZoom, increase ? "in" : "out"));
     });
     zoomWrap.appendChild(zoom);
 
@@ -858,7 +891,7 @@ export function openWaveformEditor(
     hint.className = "trim-hint";
     hint.innerHTML =
       '<span class="trim-hint-pointer">Click the waveform to move the playhead · Space play/pause · s / e check edges · l loop · , . nudge nearest edge</span>' +
-      '<span class="trim-hint-touch">Tap the waveform to move the playhead; drag the selection or its edge handles to trim.</span>';
+      '<span class="trim-hint-touch">Tap to seek. Pinch to zoom, swipe to pan, or drag a handle to trim. Hold and drag to move the selection.</span>';
     advanced.appendChild(hint);
     modal.body.appendChild(advanced);
 
@@ -898,12 +931,7 @@ export function openWaveformEditor(
 
     // ---- create WaveSurfer ----
     const playbackBackend = selectWaveformPlaybackBackend();
-    setPlaybackSession();
-    const waveformHeight = window.matchMedia(
-      "(max-width: 719px) and (max-height: 680px)"
-    ).matches
-      ? 120
-      : 160;
+    const waveformHeight = parseFloat(getComputedStyle(waveContainer).minHeight);
     const ws = WaveSurfer.create({
       container: waveContainer,
       // Use decoded PCM for precise VBR seeks except on pre-AudioSession iOS.
@@ -924,77 +952,121 @@ export function openWaveformEditor(
       previewVolumePercent / 100
     );
 
+    const view = () => ({ duration: state.duration, viewportWidth: ws.getWidth() });
+    let wheelRaf = 0;
+    let pendingWheel: ZoomFrame | null = null;
+
+    function applyZoom({ nextZoom, ...focus }: ZoomFrame): void {
+      if (wheelRaf) cancelAnimationFrame(wheelRaf);
+      wheelRaf = 0;
+      pendingWheel = null;
+      const viewport = view();
+      if (!viewport.viewportWidth || !viewport.duration) return;
+      const value = normalizeZoom(viewport, nextZoom);
+      const previousScroll = ws.getScroll();
+      if (currentZoom !== value) ws.zoom(value);
+      currentZoom = value;
+      // WaveSurfer updates the scrollable width synchronously during zoom.
+      ws.setScroll(computeZoomScroll({ ...viewport, ...focus, nextZoom: value }));
+      if (ws.getScroll() === previousScroll) {
+        // v7.8.6 only reattaches virtualized regions on scroll. Zooming out
+        // or widening the viewport can reveal a region without scrolling.
+        ws.getWrapper().parentElement?.dispatchEvent(new Event("scroll"));
+      }
+      const max = zoomLimit(viewport);
+      zoom.max = String(max);
+      zoom.value = String(value);
+      zoomIn.disabled = value >= max;
+      zoomOut.disabled = zoomAll.disabled = value === WAVEFORM_ZOOM_MIN;
+    }
+
+    function zoomAtCenter(nextZoom: number): void {
+      const width = ws.getWidth();
+      const focalViewportX = width / 2;
+      const effective = Math.max(currentZoom, width / state.duration);
+      applyZoom({
+        nextZoom,
+        focalViewportX,
+        focalTime: (ws.getScroll() + focalViewportX) / effective,
+      });
+    }
+
+    function focusOn(target: "start" | "end" | "selection"): void {
+      applyZoom(frameSelection(view(), state.start, state.end, target));
+    }
+
     const onWaveformWheel = (event: WheelEvent) => {
+      const viewport = view();
+      if (zoom.disabled || !viewport.viewportWidth) return;
+      const fit = viewport.viewportWidth / viewport.duration;
       const decision = decideWheelZoom({
-        currentZoom,
+        currentZoom: pendingWheel?.nextZoom ?? currentZoom,
+        minZoom: fit,
+        maxZoom: zoomLimit(viewport),
         deltaX: event.deltaX,
         deltaY: event.deltaY,
         ctrlKey: event.ctrlKey,
         metaKey: event.metaKey,
       });
-      if (!decision.handled || state.duration <= 0) return;
-
-      const viewportRect = waveContainer.getBoundingClientRect();
-      const viewportWidth = viewportRect.width;
-      if (viewportWidth <= 0) return;
-
+      if (!decision.handled) return;
+      event.preventDefault();
       const pointerTime = timeAtClientPoint(event.clientX, event.clientY);
-      const focalTime =
-        pointerTime ?? clamp(ws.getCurrentTime(), 0, state.duration);
-      const currentContentWidth = Math.max(
-        viewportWidth,
-        state.duration * currentZoom
-      );
-      const focalViewportX =
-        pointerTime === null
-          ? clamp(
-              (focalTime / state.duration) * currentContentWidth -
-                ws.getScroll(),
-              0,
-              viewportWidth
-            )
-          : clamp(event.clientX - viewportRect.left, 0, viewportWidth);
+      const focalTime = pointerTime ?? ws.getCurrentTime();
+      const focalViewportX = focalTime * Math.max(currentZoom, fit) - ws.getScroll();
+      pendingWheel = {
+        ...retainPendingZoomFocus(pendingWheel, { focalTime, focalViewportX }),
+        nextZoom: decision.nextZoom,
+      };
+      if (!wheelRaf) {
+        wheelRaf = requestAnimationFrame(() => {
+          if (pendingWheel) applyZoom(pendingWheel);
+        });
+      }
+    };
+    waveContainer.addEventListener("wheel", onWaveformWheel, { passive: false });
 
-      const zoomFocus = retainPendingZoomFocus(pendingZoomFocus, {
-        focalTime,
-        focalViewportX,
-      });
-      try {
-        ws.zoom(decision.nextZoom);
-      } catch {
+    function layoutZoom(): void {
+      if (!ws.getWidth() || !state.duration) return;
+      if (region) {
+        zoomAtCenter(currentZoom);
         return;
       }
-
-      currentZoom = decision.nextZoom;
-      zoom.value = String(currentZoom);
-      event.preventDefault();
-
-      if (zoomRaf) cancelAnimationFrame(zoomRaf);
-      pendingZoomFocus = zoomFocus;
-      zoomRaf = requestAnimationFrame(() => {
-        zoomRaf = 0;
-        const focus = pendingZoomFocus;
-        pendingZoomFocus = null;
-        if (!focus || destroyed || wavesurfer !== ws) return;
-        ws.setScroll(
-          computeZoomScroll({
-            ...focus,
-            duration: state.duration,
-            nextZoom: currentZoom,
-            viewportWidth,
-          })
-        );
+      // The regions plugin virtualizes offscreen regions. At width zero it
+      // would detach the handles until the first scroll, even at full fit.
+      region = regions?.addRegion({
+        id: "trim",
+        start: state.start,
+        end: state.end,
+        drag: true,
+        resize: true,
+        color: "rgba(66,65,179,0.28)",
+        minLength: MIN_REGION_LENGTH,
+      }) ?? null;
+      zoom.disabled = false;
+      zoomBar.querySelectorAll("button").forEach((button) => {
+        button.disabled = false;
       });
-    };
-    waveContainer.addEventListener("wheel", onWaveformWheel, {
-      passive: false,
+      if (shouldFocusSelection(info, state)) focusOn("selection");
+      else zoomAtCenter(WAVEFORM_ZOOM_MIN);
+    }
+    const resize = new ResizeObserver(layoutZoom);
+    const unbindTouch = bindWaveformTouch({
+      waveContainer,
+      ws,
+      state,
+      getZoom: () => currentZoom,
+      applyZoom,
+      setRegionBounds,
+      timeAtClientPoint,
+      moveTolerance: CLICK_MOVE_TOLERANCE,
+      minLength: MIN_REGION_LENGTH,
     });
     interactionCleanup = () => {
+      resize.disconnect();
+      unbindTouch();
       waveContainer.removeEventListener("wheel", onWaveformWheel);
-      if (tooltipRaf) {
-        cancelAnimationFrame(tooltipRaf);
-        tooltipRaf = 0;
-      }
+      if (wheelRaf) cancelAnimationFrame(wheelRaf);
+      if (tooltipRaf) cancelAnimationFrame(tooltipRaf);
     };
     wavesurfer = ws;
     regions = ws.registerPlugin(RegionsPlugin.create());
@@ -1002,22 +1074,18 @@ export function openWaveformEditor(
     ws.on("timeupdate", (t: number) => onTimeupdate(t));
     ws.on("pause", () => updatePlayButton());
     ws.on("play", () => updatePlayButton());
-    ws.on("finish", () => stopPlayback());
+    ws.on("finish", () => {
+      playStopAt = null;
+      updatePlayButton();
+    });
     ws.on("error", (err: Error) => {
       console.error("[waveform-editor] wavesurfer error:", err);
       showToast("Failed to load audio for editing.", "error");
     });
 
     ws.on("ready", (duration: number) => {
-      if (destroyed) return;
+      if (destroyed || wavesurfer !== ws) return;
       previewPlayback?.setVolume(previewVolumePercent / 100);
-      if (currentZoom !== WAVEFORM_ZOOM_MIN) {
-        try {
-          ws.zoom(currentZoom);
-        } catch {
-          /* decoded data was not available after all — keep the fit view */
-        }
-      }
       state.duration = duration || info.duration || 0;
 
       // Untrimmed sounds / fresh drafts arrive as start/end null → full span.
@@ -1031,19 +1099,10 @@ export function openWaveformEditor(
       state.initialStart = initStart;
       state.initialEnd = initEnd;
 
-
-      const created = regions?.addRegion({
-        id: "trim",
-        start: initStart,
-        end: initEnd,
-        drag: true,
-        resize: true,
-        color: "rgba(66,65,179,0.28)",
-        minLength: MIN_REGION_LENGTH,
-      });
-      region = created ?? null;
       syncInputs();
       updatePlayheadReadout(ws.getCurrentTime());
+      resize.observe(waveContainer);
+      layoutZoom();
 
       regions?.on("region-update", () => {
         // Only real pointer drags emit this (programmatic setOptions doesn't),

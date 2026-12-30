@@ -1,5 +1,5 @@
 export const WAVEFORM_ZOOM_MIN = 0;
-export const WAVEFORM_ZOOM_MAX = 300;
+export const WAVEFORM_ZOOM_MAX = 1000;
 export const WAVEFORM_ZOOM_STEP = 20;
 
 const DECIMAL_COMPONENT = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
@@ -152,6 +152,87 @@ export function retainPendingZoomFocus(
   candidate: ZoomFocus
 ): ZoomFocus {
   return pending ?? candidate;
+}
+
+export interface ZoomViewport {
+  duration: number;
+  viewportWidth: number;
+}
+
+export interface ZoomFrame extends ZoomFocus {
+  nextZoom: number;
+}
+
+/** Short clips can already exceed 1000 px/s at fit on a wide screen. */
+export function zoomLimit({ duration, viewportWidth }: ZoomViewport): number {
+  return Math.max(WAVEFORM_ZOOM_MAX, (4 * viewportWidth) / duration);
+}
+
+/** Zero is the only fit value, including after a round trip through a scale. */
+export function normalizeZoom(view: ZoomViewport, zoom: number): number {
+  return zoom * view.duration <= view.viewportWidth + 0.01
+    ? WAVEFORM_ZOOM_MIN
+    : Math.min(zoomLimit(view), zoom);
+}
+
+export function stepZoom(
+  view: ZoomViewport,
+  currentZoom: number,
+  direction: "in" | "out"
+): number {
+  const effective = Math.max(currentZoom, view.viewportWidth / view.duration);
+  return normalizeZoom(view, effective * (direction === "in" ? 1.5 : 1 / 1.5));
+}
+
+export function frameSelection(
+  view: ZoomViewport,
+  start: number,
+  end: number,
+  target: "start" | "end" | "selection"
+): ZoomFrame {
+  const span = end - start;
+  if (target === "selection") {
+    // Spend at most half of each available margin near a file boundary.
+    const left = start - Math.min(span / 8, start / 2);
+    const right = end + Math.min(span / 8, (view.duration - end) / 2);
+    return {
+      nextZoom: normalizeZoom(view, view.viewportWidth / (right - left)),
+      focalTime: (left + right) / 2,
+      focalViewportX: view.viewportWidth / 2,
+    };
+  }
+  const seconds = Math.min(2.25, span / 2);
+  return {
+    nextZoom: normalizeZoom(view, view.viewportWidth / seconds),
+    focalTime: target === "start" ? start : end,
+    focalViewportX: view.viewportWidth * (target === "start" ? 1 / 3 : 2 / 3),
+  };
+}
+
+export function pinchZoom(
+  view: ZoomViewport,
+  initialZoom: number,
+  initialScroll: number,
+  initialMidpoint: number,
+  midpoint: number,
+  scale: number
+): ZoomFrame {
+  const effective = Math.max(initialZoom, view.viewportWidth / view.duration);
+  return {
+    nextZoom: normalizeZoom(view, effective * scale),
+    focalTime: (initialScroll + initialMidpoint) / effective,
+    focalViewportX: midpoint,
+  };
+}
+
+export function shouldFocusSelection(
+  info: { start: number | null; end: number | null },
+  selection: { start: number; end: number; duration: number }
+): boolean {
+  return (
+    (info.start !== null || info.end !== null) &&
+    (selection.start > 0.01 || selection.end < selection.duration - 0.01)
+  );
 }
 
 export interface ZoomScrollInput {

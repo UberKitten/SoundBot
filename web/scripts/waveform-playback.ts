@@ -1,8 +1,12 @@
 import {
   closeAudioContext,
+  isIOS,
+  needsAudioResume,
+  resetPlaybackSession,
   resumeAudioContext,
   setPlaybackSession,
   shouldUseMediaElementEngine,
+  suspendAudioContext,
   watchAudioContext,
 } from "audio-platform";
 import type { AudioPlatformNavigator } from "audio-platform";
@@ -10,6 +14,7 @@ import type { AudioPlatformNavigator } from "audio-platform";
 export type WaveformPlaybackBackend = "WebAudio" | "MediaElement";
 
 interface WaveformPlayer {
+  on(event: "finish", listener: () => void): () => void;
   getMediaElement(): HTMLMediaElement;
   setMediaElement(media: HTMLMediaElement): void;
   setTime(seconds: number): void;
@@ -51,6 +56,8 @@ class PreviewPlayback implements WaveformPreviewPlayback {
   private unwatch?: () => void;
   private stale = false;
   private generation = 0;
+  private playRequested = false;
+  private readonly offFinish: () => void;
   private volume: number;
   private destroyed = false;
 
@@ -59,8 +66,11 @@ class PreviewPlayback implements WaveformPreviewPlayback {
     readonly backend: WaveformPlaybackBackend,
     volume: number
   ) {
+    this.offFinish = player.on("finish", () => this.pause());
     if (backend === "WebAudio") {
-      this.watch((player.getMediaElement() as WebAudioPlayer).audioContext);
+      const context = (player.getMediaElement() as WebAudioPlayer).audioContext;
+      this.watch(context);
+      if (isIOS()) suspendAudioContext(context);
     }
     this.volume = Math.max(0, volume);
     this.applyVolume();
@@ -74,16 +84,18 @@ class PreviewPlayback implements WaveformPreviewPlayback {
 
   async play(start?: number): Promise<void> {
     if (this.destroyed) throw new Error("Preview playback is destroyed");
-    setPlaybackSession();
     const generation = ++this.generation;
-    if (this.stale || this.context?.state === "closed") {
-      const media = this.player.getMediaElement();
-      start = start ?? media.currentTime;
-      this.replaceMedia(media);
-    }
-    if (!this.context) this.createMediaElementBridge();
-    const context = this.context!;
+    this.playRequested = true;
+    let context: AudioContext | null = null;
     try {
+      if (this.stale || this.context?.state === "closed") {
+        const media = this.player.getMediaElement();
+        start = start ?? media.currentTime;
+        this.replaceMedia(media);
+      }
+      if (!this.context) this.createMediaElementBridge();
+      context = this.context!;
+      setPlaybackSession(context);
       if (this.backend === "MediaElement") {
         // Native play, like resume, needs to happen in the gesture itself.
         if (start !== undefined) this.player.setTime(start);
@@ -92,48 +104,70 @@ class PreviewPlayback implements WaveformPreviewPlayback {
       }
       // setTime restarts a playing source. On a frozen clock, pause first and
       // seek now so any user scrub during resume takes precedence.
-      if (context.state !== "running") this.player.pause();
+      const needsResume = needsAudioResume(context);
+      if (needsResume) this.player.pause();
       if (start !== undefined) this.player.setTime(start);
-      if (context.state !== "running") {
+      if (needsResume) {
         await resumeAudioContext(context);
         if (generation !== this.generation) return;
       }
       await this.player.play();
     } catch (error) {
-      if (context === this.context &&
-          (generation === this.generation || context.state !== "running")) {
+      const current = generation === this.generation;
+      if (current || (context && context === this.context && context.state !== "running")) {
         this.stale = true;
+        if (isIOS()) this.invalidate();
+        else if (current) this.player.pause();
       }
-      if (generation !== this.generation) return;
-      this.player.pause();
-      throw error;
+      if (current) throw error;
+    } finally {
+      // A late resume may finish after Pause, but not own a newer Play.
+      if (!this.playRequested && context && context === this.context && isIOS()) {
+        suspendAudioContext(context);
+      }
     }
   }
 
   pause(): void {
     this.generation++;
+    this.playRequested = false;
     this.player.pause();
+    if (this.context && isIOS()) {
+      suspendAudioContext(this.context);
+      resetPlaybackSession(this.context);
+    }
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.pause();
-    this.releaseContext();
+    this.offFinish();
+    this.invalidate();
     if (this.backend === "WebAudio") this.releaseWebAudioSource();
+  }
+
+  private invalidate(): void {
+    this.generation++;
+    this.playRequested = false;
+    this.stale = true;
+    this.player.pause();
+    // Leave the WebAudioPlayer's PCM attached until replaceMedia transfers it.
+    if (this.context) resetPlaybackSession(this.context);
+    this.releaseContext();
   }
 
   private watch(context: AudioContext): void {
     this.context = context;
     this.stale = false;
-    this.unwatch = watchAudioContext(context, () => {
-      this.stale = true;
-      this.pause();
+    this.unwatch = watchAudioContext(context, () => this.invalidate(), () => {
+      // A newly created context can start asynchronously after modal open.
+      if (!this.playRequested) suspendAudioContext(context);
     });
   }
 
   private releaseContext(): void {
     this.unwatch?.();
+    this.unwatch = undefined;
     this.bridge?.source.disconnect();
     this.bridge?.gain.disconnect();
     this.bridge = null;
