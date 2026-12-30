@@ -28,7 +28,7 @@ import {
   ZoomFrame,
   WAVEFORM_ZOOM_MIN,
 } from "waveform-controls";
-import { bindWaveformTouch } from "waveform-touch";
+import { bindWaveformTouch, guardEditorZoom } from "waveform-touch";
 import {
   createWaveformPreviewPlayback,
   selectWaveformPlaybackBackend,
@@ -175,11 +175,14 @@ export function openWaveformEditor(
     },
     onClosed: () => {
       destroyed = true;
+      releaseZoomGuard();
       document.removeEventListener("keydown", onKeydown, true);
       destroyWavesurfer();
       if (!completed) opts.onDismissed?.();
     },
   });
+
+  const releaseZoomGuard = guardEditorZoom(modal.overlay);
 
   // ---- initial "loading" body ----
   const loading = document.createElement("div");
@@ -1051,6 +1054,8 @@ export function openWaveformEditor(
     }
     const resize = new ResizeObserver(layoutZoom);
     const unbindTouch = bindWaveformTouch({
+      modalBody: modal.body,
+      canPinch: () => !busy,
       waveContainer,
       ws,
       state,
@@ -1087,6 +1092,7 @@ export function openWaveformEditor(
       if (destroyed || wavesurfer !== ws) return;
       previewPlayback?.setVolume(previewVolumePercent / 100);
       state.duration = duration || info.duration || 0;
+      waveContainer.classList.add("trim-waveform-ready");
 
       // Untrimmed sounds / fresh drafts arrive as start/end null → full span.
       const initStart = clamp(info.start ?? 0, 0, state.duration);

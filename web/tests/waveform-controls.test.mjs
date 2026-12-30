@@ -161,6 +161,8 @@ test("selection framing gives handles 10% margins, bounded by the recording", ()
   const view = { duration: 30, viewportWidth: 360 };
   const frame = frameSelection(view, 10, 18, "selection");
   assert.equal(frame.nextZoom, 36);
+  assert.equal(frame.focalTime, 14);
+  assert.equal(frame.focalViewportX, 180);
   assert.equal(computeZoomScroll({ ...view, ...frame }), 9 * 36);
   const left = frameSelection(view, 0, 8, "selection");
   const right = frameSelection(view, 22, 30, "selection");
@@ -171,15 +173,33 @@ test("selection framing gives handles 10% margins, bounded by the recording", ()
   assert.equal(frameSelection(view, 1, 1.05, "selection").nextZoom, zoomLimit(view));
 });
 
-test("edge focus uses opposing thirds, scales with short cuts and clamps at file edges", () => {
+test("edge focus centers either handle with room independent of cut length", () => {
+  for (const [duration, start, end, seconds] of [
+    [30, 10, 11, 3],
+    [30, 10, 18, 3],
+    [4, 1.25, 2.75, 2],
+  ]) {
+    for (const viewportWidth of [360, 734]) {
+      const view = { duration, viewportWidth };
+      for (const target of ["start", "end"]) {
+        const edge = target === "start" ? start : end;
+        const frame = frameSelection(view, start, end, target);
+        assert.equal(frame.focalTime, edge);
+        assert.equal(frame.focalViewportX, viewportWidth / 2);
+        assert.equal(frame.nextZoom, viewportWidth / seconds);
+        const left = computeZoomScroll({ ...view, ...frame }) / frame.nextZoom;
+        assert.ok(Math.abs(left - (edge - seconds / 2)) < 1e-8);
+      }
+    }
+  }
+});
+
+test("edge focus clamps only at recording boundaries", () => {
   const view = { duration: 30, viewportWidth: 360 };
-  const start = frameSelection(view, 10, 18, "start");
-  const end = frameSelection(view, 10, 18, "end");
-  assert.equal(start.nextZoom, 160);
-  assert.equal(end.nextZoom, 160);
-  assert.equal(computeZoomScroll({ ...view, ...start }), 10 * 160 - 120);
-  assert.equal(computeZoomScroll({ ...view, ...end }), 18 * 160 - 240);
-  assert.equal(frameSelection(view, 3, 4, "start").nextZoom, 720);
+  const start = frameSelection(view, 0.25, 1.25, "start");
+  const end = frameSelection(view, 28.75, 29.75, "end");
+  assert.equal(computeZoomScroll({ ...view, ...start }), 0);
+  assert.equal(computeZoomScroll({ ...view, ...end }), 27 * 120);
   const short = { ...view, duration: 1 };
   const first = frameSelection(short, 0, 1, "start");
   const last = frameSelection(short, 0, 1, "end");

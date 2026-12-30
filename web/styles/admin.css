@@ -296,6 +296,12 @@ soundboard-button,
 
 /* ---- trim editor ---- */
 
+/* Release both compositor restrictions when the page needs to zoom back out. */
+.trim-zoom-locked,
+.trim-zoom-locked .admin-modal.trim-editor {
+  touch-action: pan-x pan-y;
+}
+
 .trim-editor.admin-modal {
   width: min(760px, 100%);
   max-width: 100%;
@@ -360,11 +366,17 @@ soundboard-button,
   -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;
-  touch-action: pan-y;
 }
 
-.trim-waveform ::part(scroll) {
-  touch-action: pan-y;
+/* Until decoding finishes there is no drag handler to forward vertical swipes. */
+.trim-zoom-locked .trim-waveform-ready,
+.trim-zoom-locked .trim-waveform-ready ::part(scroll) {
+  touch-action: none;
+}
+
+/* A pinch must target the stable wrapper, not a canvas replaced during zoom. */
+.trim-waveform ::part(canvases) {
+  pointer-events: none;
 }
 
 .trim-zoom-bar {
@@ -445,7 +457,6 @@ soundboard-button,
   background-color: rgba(66, 65, 179, 0.08);
   background-repeat: no-repeat;
   z-index: 4 !important;
-  touch-action: none;
   -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;

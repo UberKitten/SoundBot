@@ -201,11 +201,12 @@ export function frameSelection(
       focalViewportX: view.viewportWidth / 2,
     };
   }
-  const seconds = Math.min(2.25, span / 2);
+  // Leave the same room to extend an edge even on a very short cut.
+  const seconds = Math.min(3, Math.max(0.5, view.duration / 2));
   return {
     nextZoom: normalizeZoom(view, view.viewportWidth / seconds),
     focalTime: target === "start" ? start : end,
-    focalViewportX: view.viewportWidth * (target === "start" ? 1 / 3 : 2 / 3),
+    focalViewportX: view.viewportWidth / 2,
   };
 }
 
